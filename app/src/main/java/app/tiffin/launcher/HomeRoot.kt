@@ -1,0 +1,184 @@
+package app.tiffin.launcher
+
+import android.content.Context
+import android.graphics.Rect
+import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import kotlin.math.abs
+
+/**
+ * Root of the home screen. Detects the launcher gestures (swipe up for the drawer, swipe down for
+ * notifications, long-press on empty space) without stealing taps and scrolls from the views inside.
+ */
+class HomeRoot(ctx: Context) : FrameLayout(ctx) {
+    interface Listener {
+        /** A finger came down, before anything else is asked about it. */
+        fun onTouchStart()
+        fun gesturesEnabled(): Boolean
+        fun onSwipeUpStart()
+        fun onSwipeUpMove(dy: Float)
+        fun onSwipeUpEnd(dy: Float, vy: Float)
+        fun onSwipeDown()
+        fun onSwipeRight()
+        fun onEmptyLongPress(x: Float, y: Float)
+        fun onEmptyDoubleTap()
+        fun placing(): Boolean
+        fun onPlaceTap(x: Float, y: Float)
+    }
+
+    var listener: Listener? = null
+    private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private val longPress = ViewConfiguration.getLongPressTimeout().toLong()
+    private val downThreshold = ctx.dp(72f)
+
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = -1L
+    private var tracking = false
+    private var hTrack = false
+    private var swiping = false
+    private var swipeUp = false
+    private var swipeRight = false
+    private var fired = false
+    private var vt: VelocityTracker? = null
+    private var placeDown = false
+    private var lastTapUp = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
+    private val doubleTapSlop = ViewConfiguration.get(ctx).scaledDoubleTapSlop
+
+    private val lp = Runnable {
+        if (!swiping) {
+            fired = true
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            listener?.onEmptyLongPress(downX, downY)
+        }
+    }
+
+    private fun begin(ev: MotionEvent) {
+        if (ev.downTime == downTime) return
+        downTime = ev.downTime
+        downX = ev.x; downY = ev.y
+        swiping = false; swipeUp = false; swipeRight = false; fired = false; placeDown = false
+        vt?.recycle(); vt = VelocityTracker.obtain()
+        val l = listener
+        l?.onTouchStart()
+        tracking = l != null && l.gesturesEnabled() && !l.placing() && !scrollerAt(ev.rawX, ev.rawY)
+        hTrack = l != null && l.gesturesEnabled() && !l.placing()
+        placeDown = l?.placing() == true
+    }
+
+    private fun end() {
+        removeCallbacks(lp)
+        vt?.recycle(); vt = null
+        tracking = false; hTrack = false; swiping = false; placeDown = false
+    }
+
+    /** True if a vertically scrollable view (e.g. a list widget) is under the touch. */
+    private fun scrollerAt(rx: Float, ry: Float): Boolean = scrollerIn(this, rx.toInt(), ry.toInt())
+
+    private fun scrollerIn(v: View, x: Int, y: Int): Boolean {
+        if (v.visibility != VISIBLE) return false
+        val r = Rect(); val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        r.set(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+        if (!r.contains(x, y)) return false
+        if (v !== this && v.canScrollVertically(1)) return true
+        if (v is ViewGroup) for (i in v.childCount - 1 downTo 0) if (scrollerIn(v.getChildAt(i), x, y)) return true
+        return false
+    }
+
+    /** Shared by intercept and touch paths. Returns true when this event started/continues a swipe. */
+    private fun track(ev: MotionEvent): Boolean {
+        vt?.addMovement(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> Unit // the long-press timer starts only from onTouchEvent (empty space)
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                if (hTrack && !swiping && !fired) {
+                    if (abs(dx) > slop || abs(dy) > slop) removeCallbacks(lp)
+                    if (tracking && abs(dy) > 1.5f * slop && abs(dy) > 1.2f * abs(dx)) {
+                        swiping = true
+                        swipeUp = dy < 0
+                        if (swipeUp) listener?.onSwipeUpStart()
+                    } else if (dx > 1.5f * slop && dx > 1.2f * abs(dy)) {
+                        // A swipe right of any length or speed opens Discover, wherever on the home screen it starts.
+                        swiping = true; swipeRight = true; hTrack = false; tracking = false
+                        listener?.onSwipeRight()
+                    }
+                }
+                if (swiping) {
+                    if (swipeUp) listener?.onSwipeUpMove(dy)
+                    else if (!swipeRight && dy > downThreshold && tracking) {
+                        tracking = false
+                        listener?.onSwipeDown()
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (swiping && swipeUp) {
+                    vt?.computeCurrentVelocity(1000)
+                    listener?.onSwipeUpEnd(ev.y - downY, vt?.yVelocity ?: 0f)
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (swiping && swipeUp) listener?.onSwipeUpEnd(ev.y - downY, 0f)
+            }
+        }
+        val s = swiping
+        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) end()
+        return s
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        // Keep the system back gesture off the left edge (mid-screen) so a swipe right from the edge still reaches us.
+        val h = context.dpi(200)
+        val top = ((b - t) / 2 - h / 2).coerceAtLeast(0)
+        systemGestureExclusionRects = listOf(Rect(0, top, context.dpi(28), top + h))
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            begin(ev)
+            if (placeDown) return true
+        }
+        begin(ev)
+        return track(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        begin(ev)
+        if (placeDown) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                val x = ev.x; val y = ev.y
+                end()
+                listener?.onPlaceTap(x, y)
+            } else if (ev.actionMasked == MotionEvent.ACTION_CANCEL) end()
+            return true
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Empty space: keep receiving the gesture.
+            if (tracking) postDelayed(lp, longPress)
+            return true
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_UP && hTrack && !swiping && !fired &&
+            abs(ev.x - downX) < slop * 2 && abs(ev.y - downY) < slop * 2) {
+            // A short tap on empty space: two of them close together make a double tap.
+            val twice = lastTapUp != 0L && ev.eventTime - lastTapUp <= doubleTapTimeout &&
+                abs(ev.x - lastTapX) < doubleTapSlop && abs(ev.y - lastTapY) < doubleTapSlop
+            if (twice) { lastTapUp = 0L; end(); listener?.onEmptyDoubleTap(); return true }
+            lastTapUp = ev.eventTime; lastTapX = ev.x; lastTapY = ev.y
+        } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && (swiping || abs(ev.x - downX) > slop * 2 || abs(ev.y - downY) > slop * 2)) {
+            lastTapUp = 0L
+        }
+        track(ev)
+        return true
+    }
+}

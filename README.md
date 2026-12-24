@@ -1,0 +1,88 @@
+# Tiffin
+
+A calm home screen for Android that sizes your apps by how much you use them.
+
+<p>
+  <img src="docs/home.png" width="240" alt="The Tiffin home screen: a greeting, the clock, weather, a currency line, app tiles in three sizes and the Quick action tile">
+  <img src="docs/drawer.png" width="240" alt="The app drawer, with apps grouped into shelves">
+  <img src="docs/setup.png" width="240" alt="Choosing the drawer style during the first setup">
+</p>
+
+## What it does
+
+- **Tiles that follow your habits.** The apps you use most get the bigger tiles.
+- **A drawer with shelves.** Your apps are sorted into 16 shelves by what they're for, or shown as one list from A to Z. You can rename shelves, add your own and move apps between them.
+- **A Quick action tile.** The wide tile in the middle opens one thing you choose: a web page, an app, or an app's shortcut such as New note.
+- **The top line.** Weather, air quality and exchange rates for the currencies you pick.
+- **Work hours.** Work apps come first during your hours, and step back after.
+- **Double tap to sleep.** Double-tap an empty spot to turn the screen off.
+- Widgets, search with contacts and a calculator, themed icons, and a dock.
+
+There is a short setup the first time. You can skip every step and change everything later in Launcher settings (hold an empty spot on the home screen).
+
+## Install
+
+You need Android 14 or newer.
+
+1. On your phone, download the APK from [Releases](https://github.com/Ha-roun/tiffin-launcher/releases/latest).
+2. Open the file. If Android asks, allow your browser to install unknown apps, then go back and tap Install.
+3. Open Tiffin, go through the setup, and set it as your default home app when it asks. You can also do this in Android's settings under Apps › Default apps › Home app.
+
+**On a Samsung phone,** Auto Blocker can stop apps that don't come from a store. If the install is blocked, turn it off in Settings › Security and privacy › Auto Blocker, install Tiffin, then turn it back on.
+
+**If a switch says "Restricted setting".** Android does this for Usage access and Accessibility when an app doesn't come from a store. Open Settings › Apps › Tiffin, tap ⋮ in the corner, choose "Allow restricted settings", then try again.
+
+**To go back to your old home screen,** choose it under Apps › Default apps › Home app, or uninstall Tiffin.
+
+## Permissions
+
+Tiffin explains each of the first four on its own screen before Android asks. All four are optional.
+
+| Permission | What it's for |
+| --- | --- |
+| Usage access | Sizing tiles by how much you use your apps, suggesting your most-used apps, and showing screen time |
+| Approximate location | Weather and air quality where you are. You can type a city instead |
+| Contacts | Showing people in the drawer's search |
+| Accessibility service | Double tap to sleep. It only turns the screen off, and can't read your screen |
+| See all apps | Listing your apps. A launcher can't work without it |
+| Internet | Weather, air quality, city search and exchange rates |
+| Set alarms | Opening your clock app from the time |
+| Set wallpaper | Changing the wallpaper from the home screen |
+| Expand the status bar | Opening notifications with a swipe down |
+| Request to uninstall apps | Uninstall in an app's menu. Android always asks you first |
+| Install shortcuts | Receiving shortcuts that other apps add to the home screen |
+
+## Privacy
+
+Tiffin has no account, no ads and no tracking. It sends nothing anywhere except the weather, air quality and exchange rate requests:
+
+| Request | Goes to | What is sent |
+| --- | --- | --- |
+| Weather and air quality | [Open-Meteo](https://open-meteo.com/) | Your approximate position, or the city you chose |
+| City search, only if you type a city for the weather | Open-Meteo | The letters you type |
+| Exchange rates | [Exchange Rate API](https://www.exchangerate-api.com) | Nothing about you |
+
+As with any request, those services can see your IP address. Your name, apps, usage, contacts and settings stay on your phone.
+
+Some taps open another app, and what you do there is up to that app. The search bar, the microphone, Lens, the weather and the rates open the Google app or your browser.
+
+## Build it yourself
+
+You need JDK 17 and the Android SDK (platform 35).
+
+```
+./gradlew assembleRelease
+```
+
+Without a key of your own, the build is signed with your debug key, so it can't update a copy from Releases. To use your own key, point `TIFFIN_SIGNING` at a properties file as described in `app/build.gradle.kts`.
+
+## Credits
+
+- Rates by [Exchange Rate API](https://www.exchangerate-api.com)
+- Weather and air quality data by [Open-Meteo](https://open-meteo.com/), under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- [DotGothic16](https://github.com/fontworks-fonts/DotGothic16) font, under the [SIL Open Font License 1.1](licenses/DotGothic16-OFL.txt)
+- Material icons, Material Components and AndroidX by Google, under the Apache License 2.0
+
+## Licence
+
+[MIT](LICENSE)

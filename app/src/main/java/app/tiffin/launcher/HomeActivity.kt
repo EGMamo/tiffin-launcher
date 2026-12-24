@@ -1,0 +1,1713 @@
+package app.tiffin.launcher
+
+import android.Manifest
+import android.app.Activity
+import android.app.WallpaperManager
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetHostView
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Rect
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.UserHandle
+import android.provider.AlarmClock
+import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.RelativeSizeSpan
+import android.text.style.TypefaceSpan
+import android.util.Log
+import android.util.SizeF
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextClock
+import android.widget.TextView
+import android.widget.Toast
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** Widget host view that reports its own long-press, even when the widget's content is clickable. */
+class WidgetHostView(ctx: Context) : AppWidgetHostView(ctx) {
+    var onLong: (() -> Unit)? = null
+    private var fired = false
+    private var dx = 0f
+    private var dy = 0f
+    private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private val lp = Runnable { fired = true; onLong?.invoke() }
+    var lastW = -1
+    var lastH = -1
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { fired = false; dx = ev.x; dy = ev.y; postDelayed(lp, ViewConfiguration.getLongPressTimeout().toLong()) }
+            MotionEvent.ACTION_MOVE -> if (abs(ev.x - dx) > slop || abs(ev.y - dy) > slop) removeCallbacks(lp)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> removeCallbacks(lp)
+        }
+        return fired || super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean = if (fired) true else super.onTouchEvent(ev)
+}
+
+class LauncherWidgetHost(ctx: Context) : AppWidgetHost(ctx, 1024) {
+    override fun onCreateView(context: Context, appWidgetId: Int, appWidget: AppWidgetProviderInfo?): AppWidgetHostView =
+        WidgetHostView(context)
+}
+
+class MenuEntry(val label: String, val icon: Drawable? = null, val sep: Boolean = false, val action: () -> Unit = {})
+
+/** A row that shrinks a little while it is pressed. */
+class ShrinkRow(ctx: Context) : LinearLayout(ctx) {
+    override fun setPressed(pressed: Boolean) {
+        val was = isPressed
+        super.setPressed(pressed)
+        if (was != pressed) pressShrink(pressed)
+    }
+}
+
+class ShrinkFrame(ctx: Context) : FrameLayout(ctx) {
+    override fun setPressed(pressed: Boolean) {
+        val was = isPressed
+        super.setPressed(pressed)
+        if (was != pressed) pressShrink(pressed)
+    }
+}
+
+class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
+    companion object {
+        const val REQ_BIND = 11
+        const val REQ_CONFIG = 12
+        const val REQ_PERM = 13
+        const val REQ_WALL = 14
+        const val REQ_CONTACTS = 15
+        const val GSA = "com.google.android.googlequicksearchbox"
+        const val LENS = "com.google.ar.lens"
+        const val CHROME = "com.android.chrome"
+        const val TAG = "Tiffin"
+        private const val AIR_RETRY = 3 * 60_000L
+    }
+
+    lateinit var store: Store
+    lateinit var pal: Pal
+    private lateinit var look: Look
+    private lateinit var root: HomeRoot
+    private lateinit var content: LinearLayout
+    private lateinit var bento: BentoView
+    private lateinit var dock: LinearLayout
+    private lateinit var drawer: ShelfDrawer
+    private lateinit var overlay: FrameLayout
+    private lateinit var greeting: TextView
+    private lateinit var dateText: TextView
+    private lateinit var clock: TextView
+    private lateinit var feed: GoogleFeed
+    private lateinit var weatherLine: TextView
+    private lateinit var notes: NoteBox
+    private var notesKey: String? = null
+    private var shownAir: Notice? = null
+    private var airTried = -AIR_RETRY
+    private lateinit var dayBar: DayBar
+    private lateinit var dayPct: TextView
+    private lateinit var ratesLine: TextView
+    private lateinit var searchPill: ShrinkRow
+    private lateinit var searchIcon: ImageView
+    private lateinit var searchHint: TextView
+    private lateinit var micIcon: ImageView
+    private lateinit var lensIcon: ImageView
+    private lateinit var centre: CentreTile
+    private lateinit var awm: AppWidgetManager
+    private lateinit var host: LauncherWidgetHost
+
+    private val ui = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private val widgetViews = HashMap<Int, WidgetHostView>()
+    private val tiles = HashMap<Long, TileView>()
+    private var builtVersion = -1
+    private var bentoBuilt = false
+    private var sysTop = 0
+    private var sysBottom = 0
+    private var lightWallpaper = false
+    private var wasNight = false
+    private var menuCard: View? = null
+    private var menuScrim: View? = null
+    private var pendingId = -1
+    private var pendingProvider: AppWidgetProviderInfo? = null
+    private var pendingSx = 2
+    private var pendingSy = 1
+    private var resumed = false
+    private var keepDrawer = false
+    private var hadUsageAccess = false
+    private var shownThemed = false
+    private var shownCurrencies: List<String> = emptyList()
+    private var shownSensitive = false
+    @Volatile private var weatherBusy = false
+    /** The weather line is asking for a city, so it needs replacing as soon as there is one. */
+    private var askedForPlace = false
+    @Volatile private var ratesBusy = false
+    private val touched = LinkedHashSet<Pair<String, UserHandle>>()
+
+    private val isNight get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    /** The next refresh: at most 20 seconds away, and never later than the start of the next minute. */
+    private fun untilTick() = minOf(20_000L, 60_020L - System.currentTimeMillis() % 60_000L)
+
+    private val tick = object : Runnable {
+        override fun run() {
+            updateTime()
+            refreshUsageText()
+            drawer.tick()
+            if (airDue(Weather.from(store.weatherJson))) refreshWeather(false)
+            ui.postDelayed(this, untilTick())
+        }
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setDecorFitsSystemWindows(false)
+        store = Store.get(this)
+        pal = Pal(this)
+        wasNight = isNight
+        awm = AppWidgetManager.getInstance(this)
+        host = LauncherWidgetHost(this)
+        val quick = !AppRepo.complete && store.layoutGen >= 2 && store.migrated >= 1
+        val late = quick || AppRepo.complete
+        if (quick) AppRepo.loadFirst(this, homeApps()) else if (!late) AppRepo.load(this)
+        if (store.layoutGen < 2) Seed.run(store) { id -> try { host.deleteAppWidgetId(id) } catch (_: Exception) {} }
+        Seed.migrate(store)
+        feed = GoogleFeed(this)
+        computeWallpaperColors()
+        chipColours()
+        buildStatic()
+        setContentView(root)
+        root.requestApplyInsets()
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { handleBack() }
+        if (AppRepo.apps.isNotEmpty()) dropUninstalled()
+        Rank.trimPins(store)
+        Rank.fillCounts(this, store)
+        shownThemed = store.themed
+        shownCurrencies = store.currencies
+        shownSensitive = store.aqiSensitive
+        populate(false)
+        applyLook()
+        updateTime()
+        renderRates()
+        showCachedWeather()
+        if (Flavor.ASK_ON_START) askLocationOnce()
+        hadUsageAccess = Rank.hasUsageAccess(this)
+        AppRepo.launcherApps(this).registerCallback(packages, ui)
+        if (late) worker.execute {
+            AppRepo.load(applicationContext)
+            ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh() } }
+        } else drawer.refresh()
+    }
+
+    /** The apps the home screen, the dock and the centre tile need. */
+    private fun homeApps(): Set<Pair<String, Long>> {
+        val out = HashSet<Pair<String, Long>>()
+        for (i in store.items) i.pkg?.let { out.add(it to i.user) }
+        CentreTile.app(store)?.let { k ->
+            out.add(k.substringBefore('/') to (k.substringAfterLast('@').toLongOrNull() ?: 0L))
+        }
+        return out
+    }
+
+    /**
+     * Android reports every package that changes, including helpers with no icon that update in the background.
+     * Each report is checked off the main thread, and only the tiles of apps that really look different are touched.
+     */
+    private val packages = object : LauncherApps.Callback() {
+        override fun onPackageRemoved(p: String, u: UserHandle) = packageTouched(p, u)
+        override fun onPackageAdded(p: String, u: UserHandle) = packageTouched(p, u)
+        override fun onPackageChanged(p: String, u: UserHandle) = packageTouched(p, u)
+        override fun onPackagesAvailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
+        override fun onPackagesUnavailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
+    }
+
+    private val flushPackages = Runnable {
+        val list = touched.toList()
+        touched.clear()
+        refreshLens()
+        val themed = store.themed
+        val palette = pal
+        worker.execute {
+            val pkgs = HashSet<String>()
+            for ((p, u) in list) {
+                val keys = AppRepo.refreshPackage(applicationContext, p, u, palette, themed)
+                Log.i(TAG, "package $p: ${if (keys == null) "nothing to redraw" else "${keys.size} icon(s) changed"}")
+                if (keys != null) pkgs.add(p)
+            }
+            if (pkgs.isNotEmpty()) ui.post { if (!isDestroyed) appsChanged(pkgs) }
+        }
+    }
+
+    private fun packageTouched(p: String, u: UserHandle) {
+        touched.add(p to u)
+        ui.removeCallbacks(flushPackages)
+        ui.postDelayed(flushPackages, 500)
+    }
+
+    private fun appsChanged(pkgs: Set<String>) {
+        dropUninstalled()
+        val here = store.items.any { it.pkg in pkgs }
+        if (here || store.version != builtVersion) {
+            refreshIcons(pkgs)
+            populate(resumed && drawer.visibility != View.VISIBLE)
+        }
+        drawer.appsChanged()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        try { host.startListening() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { AppRepo.launcherApps(this).unregisterCallback(packages) } catch (_: Exception) {}
+        ui.removeCallbacksAndMessages(null)
+        worker.shutdown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try { host.stopListening() } catch (_: Exception) {}
+        // coming back from Drawer settings lands in the drawer again; from an app, on the home screen
+        if (drawer.isOpen && !keepDrawer) drawer.close(false)
+        dismissMenu()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        keepDrawer = false
+        App.onReset = { ui.post { if (resumed) rebuildForChange() } }
+        computeWallpaperColors()
+        if (look.light != lightWallpaper) applyLook()
+        applyBars()
+        applySettings()
+        // New sizes are applied only now, before the first frame, as the user comes back to the home screen.
+        // Usage access is checked on every return home; the moment it is on, today's screen time is read and tiles re-rank.
+        Rank.invalidate()
+        val access = Rank.hasUsageAccess(this)
+        Rank.morningReset(store)
+        val justGranted = access && !store.rankedWithAccess
+        if (justGranted || System.currentTimeMillis() - store.rankTs >= Rank.HOUR) {
+            Rank.rerank(this, store)
+            store.rankedWithAccess = access
+        } else if (!access && store.rankedWithAccess) store.rankedWithAccess = false
+        hadUsageAccess = access
+        if (store.version != builtVersion) populate(false) else refreshUsageText()
+        updateTime()
+        ui.removeCallbacks(tick)
+        ui.postDelayed(tick, untilTick())
+        refreshRates(false)
+        refreshWeather(false)
+        drawer.syncSettings()
+        drawer.refresh()
+        if (Flavor.ASK_ON_START) ui.post { askUsageOnce() }
+        Flavor.resumed(this)
+    }
+
+    /** Picks up what was changed in Launcher settings, touching only what depends on it. */
+    private fun applySettings() {
+        Rank.trimPins(store)
+        Rank.fillCounts(this, store)
+        if (store.themed != shownThemed) {
+            shownThemed = store.themed
+            IconCache.clear()
+            refreshIcons(null)
+            drawer.iconChanged()
+        }
+        if (store.currencies != shownCurrencies) {
+            shownCurrencies = store.currencies
+            renderRates()
+        }
+        if (store.aqiSensitive != shownSensitive) {
+            shownSensitive = store.aqiSensitive
+            showCachedWeather()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        App.onReset = null
+        ui.removeCallbacks(tick)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+            dismissMenu()
+            if (drawer.isOpen) drawer.close(true)
+        }
+    }
+
+    /** Dark mode and similar changes restyle what is on screen; the activity is never rebuilt for them. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isNight == wasNight) return
+        wasNight = isNight
+        pal = Pal(this)
+        drawer.setPalette(pal)
+        if (store.themed && IconCache.bgOverride == null) {
+            IconCache.clear()
+            refreshIcons(null)
+            drawer.iconChanged()
+        }
+        applyBars()
+    }
+
+    private fun handleBack() {
+        if (menuCard != null) dismissMenu() else drawer.back()
+    }
+
+    private fun rebuildForChange() { if (store.version != builtVersion) populate(true) }
+
+    fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    // ------------------------------------------------------------------ colours
+
+    private fun computeWallpaperColors() {
+        lightWallpaper = try {
+            val wc = WallpaperManager.getInstance(this).getWallpaperColors(WallpaperManager.FLAG_SYSTEM)
+            wc != null && (wc.colorHints and android.app.WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0
+        } catch (_: Exception) {
+            !isNight
+        }
+    }
+
+    private fun applyBars() {
+        // the drawer is dark glass in every theme, so its status bar icons are always light
+        val light = lightWallpaper && !drawer.isOpen
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
+    }
+
+    /** Themed icons: light glyph on a dark chip over dark wallpapers so they stay legible. True if the colours changed. */
+    private fun chipColours(): Boolean {
+        val dark = !lightWallpaper
+        if ((IconCache.bgOverride != null) == dark) return false
+        IconCache.bgOverride = if (dark) 0xFF3A3A44.toInt() else null
+        IconCache.fgOverride = if (dark) 0xFFF2F2F7.toInt() else null
+        return true
+    }
+
+    private fun applyLook() {
+        look = Look(lightWallpaper)
+        restyleTaps()
+        if (chipColours() && store.themed) {
+            IconCache.clear()
+            refreshIcons(null)
+            drawer.iconChanged()
+        }
+        for (t in listOf(greeting, dateText, clock, weatherLine, dayPct, ratesLine)) {
+            t.setTextColor(if (t === clock || t === dateText) look.text else look.sub)
+            t.softShadow(look)
+        }
+        dayBar.look = look; dayBar.invalidate()
+        searchPill.background = GlassDrawable(look, dp(24f))
+        searchIcon.setColorFilter(look.sub)
+        micIcon.setColorFilter(look.text)
+        lensIcon.setColorFilter(look.text)
+        searchHint.setTextColor(look.sub)
+        dock.background = GlassDrawable(look, dp(32f))
+        centre.applyLook(look)
+        for (t in tiles.values) t.applyLook(look)
+        showCachedWeather()
+    }
+
+    // ------------------------------------------------------------------ static UI
+
+    private fun sideMargin(l: Int, t: Int, r: Int, b: Int) = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dpi(l), dpi(t), dpi(r), dpi(b)) }
+
+    private fun buildStatic() {
+        look = Look(lightWallpaper)
+        root = HomeRoot(this)
+        root.listener = this
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(content, FrameLayout.LayoutParams(-1, -1))
+
+        val head = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(24), dpi(10), dpi(24), 0) }
+
+        greeting = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); typeface = Fonts.sans; includeFontPadding = false
+        }
+        dateText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); typeface = Fonts.sansMedium; includeFontPadding = false
+            letterSpacing = 0.14f
+        }
+        clock = TextView(this).apply {
+            text = timeNow()
+            typeface = Fonts.dot(this@HomeActivity); includeFontPadding = false
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 112f)
+            tappable(this) { openClockAlarms() }
+        }
+        weatherLine = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); typeface = Fonts.sans; includeFontPadding = false
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            tappable(this) { if (!Flavor.weatherTap(this@HomeActivity)) openWeather() }
+        }
+        dayBar = DayBar(this)
+        dayPct = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); typeface = Fonts.dot(this@HomeActivity); includeFontPadding = false
+        }
+        ratesLine = TextView(this).apply {
+            typeface = Fonts.dot(this@HomeActivity); includeFontPadding = false
+            maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(10, 16, 1, TypedValue.COMPLEX_UNIT_SP)
+            tappable(this) { openRatesConverter() }
+            setOnLongClickListener { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); openSettings(SettingsActivity.CURRENCIES); true }
+        }
+        tappable(greeting) { openCalendarToday() }
+        tappable(dateText) { openCalendarToday() }
+        head.addView(greeting, LinearLayout.LayoutParams(-2, -2))
+        head.addView(dateText, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(10) })
+        head.addView(clock, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(2) })
+        head.addView(weatherLine, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(4) })
+        notes = NoteBox(this)
+        head.addView(notes, LinearLayout.LayoutParams(-1, -2))
+        val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        dayRow.addView(dayBar, LinearLayout.LayoutParams(0, dpi(10), 1f))
+        dayRow.addView(dayPct, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(10) })
+        tappable(dayRow) { openCalendarToday() }
+        head.addView(dayRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(12) })
+        head.addView(ratesLine, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(12) })
+        content.addView(head, LinearLayout.LayoutParams(-1, -2))
+
+        // --- bento grid
+        bento = BentoView(this)
+        content.addView(bento, LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dpi(14), dpi(14), dpi(14), dpi(8)) })
+
+        // --- search pill
+        searchPill = ShrinkRow(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setOnClickListener { openGoogleSearch() }
+        }
+        searchIcon = ImageView(this).apply { setImageResource(R.drawable.ic_search) }
+        searchHint = TextView(this).apply {
+            text = "Search"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); typeface = Fonts.sans; includeFontPadding = false
+        }
+        micIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_mic); setPadding(dpi(9), dpi(9), dpi(9), dpi(9))
+            setOnClickListener { openVoiceSearch() }
+        }
+        lensIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_lens); setPadding(dpi(9), dpi(9), dpi(9), dpi(9))
+            contentDescription = "Google Lens"
+            setOnClickListener { openLens() }
+        }
+        refreshLens()
+        searchPill.addView(searchIcon, LinearLayout.LayoutParams(dpi(20), dpi(20)).apply { leftMargin = dpi(18); rightMargin = dpi(10) })
+        searchPill.addView(searchHint, LinearLayout.LayoutParams(0, -2, 1f))
+        searchPill.addView(lensIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)))
+        searchPill.addView(micIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)).apply { rightMargin = dpi(6) })
+        content.addView(searchPill, LinearLayout.LayoutParams(-1, dpi(46)).apply { setMargins(dpi(56), dpi(4), dpi(56), 0) })
+
+        // --- floating dock
+        dock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpi(8), 0, dpi(8), 0)
+        }
+        for (i in 0 until Store.DOCK) dock.addView(ShrinkFrame(this), LinearLayout.LayoutParams(0, -1, 1f))
+        content.addView(dock, LinearLayout.LayoutParams(-1, dpi(64)).apply { setMargins(dpi(26), dpi(10), dpi(26), dpi(10)) })
+
+        centre = CentreTile(this, look)
+
+        // --- drawer & overlay
+        drawer = ShelfDrawer(this, store, this)
+        root.addView(drawer, FrameLayout.LayoutParams(-1, -1))
+        overlay = FrameLayout(this)
+        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+
+        root.setOnApplyWindowInsetsListener { _, ins ->
+            val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val ime = ins.getInsets(WindowInsets.Type.ime())
+            sysTop = bars.top; sysBottom = bars.bottom
+            content.setPadding(0, bars.top, 0, bars.bottom)
+            drawer.setInsets(bars.top, bars.bottom, ime.bottom)
+            ins
+        }
+        drawer.setPalette(pal)
+    }
+
+    // ------------------------------------------------------------------ header text
+
+    private fun greetingText(): String {
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val g = when (h) {
+            in 5..11 -> "Good morning"
+            in 12..16 -> "Good afternoon"
+            in 17..21 -> "Good evening"
+            else -> "Good night"
+        }
+        val name = Flavor.name(store)
+        return if (name.isEmpty()) g else "$g, $name"
+    }
+
+    private fun smallCaps(s: String): CharSequence {
+        val sb = SpannableStringBuilder()
+        for (ch in s) {
+            if (ch.isLowerCase()) {
+                val st = sb.length
+                sb.append(ch.uppercaseChar())
+                sb.setSpan(RelativeSizeSpan(0.8f), st, st + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else sb.append(ch)
+        }
+        return sb
+    }
+
+    /** Numbers go in the dot-matrix font; everything else stays in the sans-serif. */
+    private fun dotDigits(s: String): CharSequence {
+        val sb = SpannableStringBuilder(s)
+        val dot = Fonts.dot(this)
+        var i = 0
+        while (i < s.length) {
+            if (s[i].isDigit()) {
+                var j = i
+                while (j < s.length && (s[j].isDigit() || s[j] == '.')) j++
+                sb.setSpan(TypefaceSpan(dot), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                i = j
+            } else i++
+        }
+        return sb
+    }
+
+    private fun timeNow(): String = SimpleDateFormat(if (android.text.format.DateFormat.is24HourFormat(this)) "HH:mm" else "h:mm", Locale.getDefault()).format(System.currentTimeMillis())
+
+    private fun updateTime() {
+        clock.text = timeNow()
+        greeting.text = greetingText()
+        dateText.text = smallCaps(SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(System.currentTimeMillis()))
+        val c = Calendar.getInstance()
+        val f = (c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE)) / 1440f
+        dayBar.frac = f
+        dayPct.text = "${(f * 100).toInt()}%"
+    }
+
+    // ------------------------------------------------------------------ populate bento + dock
+
+    /** Brings the tiles and the dock in line with the store. Anything that did not change is left alone. */
+    private fun populate(animate: Boolean) {
+        rebuildBento(animate)
+        populateDock()
+        builtVersion = store.version
+    }
+
+    /** Drops home and dock items whose app has really been uninstalled, not just switched off or being updated. */
+    private fun dropUninstalled(): Boolean {
+        val gone = store.items.filter { it.type == "app" && AppRepo.find(it.pkg, it.cls, it.user) == null && !installed(it.pkg) }
+        if (gone.isEmpty()) return false
+        store.items.removeAll(gone.toSet())
+        store.save()
+        Rank.fillCounts(this, store)
+        return true
+    }
+
+    private fun installed(pkg: String?): Boolean = try {
+        packageManager.getApplicationInfo(pkg ?: "", 0); true
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+
+    private fun rebuildBento(animate: Boolean) {
+        val items = store.homeItems()
+        val dayHash = Rank.dayKey(System.currentTimeMillis()).hashCode() and 0x7fff
+        val kinds = intArrayOf(TileView.COOKIE, TileView.CLOVER, TileView.SOFT)
+        var bigIndex = 0
+        val entries = ArrayList<BentoEntry>()
+        val live = HashSet<Long>()
+        for (item in items) {
+            if (item.type == "widget") {
+                val v = widgetView(item) ?: continue
+                entries.add(BentoEntry("w${item.id}", v, item.spanX.coerceIn(1, 6), item.spanY.coerceIn(1, 6), widget = true))
+                continue
+            }
+            if (item.type == "app" && AppRepo.find(item.pkg, item.cls, item.user) == null) continue
+            live.add(item.id)
+            val fresh = item.id !in tiles
+            val tile = tiles.getOrPut(item.id) {
+                TileView(this, look).apply {
+                    setOnClickListener { launchItem(item, it) }
+                    setOnLongClickListener { homeMenu(item, this); true }
+                }
+            }
+            val mode = when (item.tier) { 2 -> TileView.BIG; 1 -> TileView.MEDIUM; else -> TileView.SMALL }
+            val kind = if (mode == TileView.BIG) kinds[(bigIndex++ + dayHash) % kinds.size] else TileView.RECT
+            if (fresh) tile.icon = iconFor(item)
+            tile.label = labelFor(item)
+            tile.pinned = item.pinned
+            tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item.pkg) else ""
+            tile.setTier(mode, kind, animate)
+            val (sx, sy) = when (mode) { TileView.BIG -> 2 to 2; TileView.MEDIUM -> 2 to 1; else -> 1 to 1 }
+            entries.add(BentoEntry("a${item.id}", tile, sx, sy))
+        }
+        tiles.keys.retainAll(live)
+        centre.refresh()
+        if (centre.shown) {
+            centre.view.setTier(TileView.CENTRE, TileView.RECT, false)
+            entries.add(BentoEntry("centre", centre.view, 2, 1, reserved = true))
+        }
+        bento.setEntries(entries, animate)
+        bentoBuilt = true
+    }
+
+    private fun refreshUsageText() {
+        for (item in store.homeItems()) {
+            if (item.type != "app" || item.tier != 2) continue
+            tiles[item.id]?.usage = Rank.usageText(this, store, item.pkg)
+        }
+    }
+
+    private fun populateDock() {
+        for (slot in 0 until Store.DOCK) {
+            val holder = dock.getChildAt(slot) as FrameLayout
+            val item = store.dockItem(slot)?.takeIf { it.type != "app" || AppRepo.find(it.pkg, it.cls, it.user) != null }
+            if (holder.tag == (item?.id ?: -1L)) continue
+            holder.tag = item?.id ?: -1L
+            holder.removeAllViews()
+            holder.setOnClickListener(null)
+            holder.isClickable = false
+            if (item != null) {
+                val img = ImageView(this).apply { setImageDrawable(iconFor(item)) }
+                holder.contentDescription = labelFor(item)
+                holder.addView(img, FrameLayout.LayoutParams(dpi(40), dpi(40), Gravity.CENTER))
+                holder.setOnClickListener { launchItem(item, img) }
+                holder.setOnLongClickListener { dockMenu(item, slot, holder); true }
+            } else {
+                holder.contentDescription = "Empty dock slot"
+                holder.setOnLongClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    pickApp("Add to dock") { e -> placeApp(e, "dock", slot) }; true
+                }
+            }
+        }
+    }
+
+    /** Swaps icons and names in place. `pkgs` limits it to the apps that changed; null means every icon. */
+    private fun refreshIcons(pkgs: Set<String>?) {
+        for (item in store.homeItems()) {
+            if (item.type == "widget" || (pkgs != null && item.pkg !in pkgs)) continue
+            val tile = tiles[item.id] ?: continue
+            tile.icon = iconFor(item)
+            tile.label = labelFor(item)
+        }
+        for (slot in 0 until Store.DOCK) {
+            val item = store.dockItem(slot) ?: continue
+            if (pkgs != null && item.pkg !in pkgs) continue
+            ((dock.getChildAt(slot) as FrameLayout).getChildAt(0) as? ImageView)?.setImageDrawable(iconFor(item))
+        }
+    }
+
+    private fun commitRebuild() { store.save(); Rank.fillCounts(this, store); populate(true) }
+
+    fun iconFor(item: Item): Drawable? {
+        when (item.type) {
+            "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.let { return IconCache.forApp(this, it, pal, store.themed) }
+            "shortcut" -> {
+                shortcutInfo(item)?.let { si ->
+                    IconCache.forDrawable(this, AppRepo.shortcutIcon(this, si), pal, false)?.let { return it }
+                }
+                AppRepo.apps.firstOrNull { it.pkg == item.pkg }?.let { return IconCache.forApp(this, it, pal, store.themed) }
+            }
+            "legacy" -> item.icon?.let { name ->
+                BitmapFactory.decodeFile(File(filesDir, name).path)?.let { return BitmapDrawable(resources, it) }
+            }
+        }
+        return null
+    }
+
+    private fun shortcutInfo(item: Item) = try {
+        val q = LauncherApps.ShortcutQuery().setPackage(item.pkg).setShortcutIds(listOf(item.sid))
+            .setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED or LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC or LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST)
+        AppRepo.launcherApps(this).getShortcuts(q, AppRepo.userByKey(this, item.user))?.firstOrNull()
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun labelFor(item: Item): String = when (item.type) {
+        "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.label ?: ""
+        else -> item.label ?: ""
+    }
+
+    private fun widgetView(item: Item): View? {
+        val info = awm.getAppWidgetInfo(item.widgetId) ?: return null
+        val hv = widgetViews.getOrPut(item.widgetId) {
+            (host.createView(this, item.widgetId, info) as WidgetHostView).also { v ->
+                v.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) { outline.setRoundRect(0, 0, view.width, view.height, dp(22f)) }
+                }
+                v.clipToOutline = true
+                v.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                    val w = r - l; val h = b - t
+                    if (w > 0 && h > 0 && (w != v.lastW || h != v.lastH)) {
+                        v.lastW = w; v.lastH = h
+                        val d = resources.displayMetrics.density
+                        try { v.updateAppWidgetSize(Bundle(), listOf(SizeF(w / d, h / d))) } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+        hv.tag = item
+        hv.onLong = { widgetMenu(item, hv) }
+        return hv
+    }
+
+    /** `tier` null hands the size back to the launcher. */
+    private fun pinSize(item: Item, tier: Int?) {
+        if (tier == null) item.pinned = false
+        else {
+            val cap = when (tier) { 2 -> store.bigCount; 1 -> store.medCount; else -> Int.MAX_VALUE }
+            if (store.homeItems().count { it !== item && it.pinned && it.tier == tier } >= cap) {
+                toast(if (tier == 2) "All $cap big tiles are already pinned" else "All $cap medium tiles are already pinned")
+                return
+            }
+            item.tier = tier
+            item.pinned = true
+        }
+        commitRebuild()
+    }
+
+    // ------------------------------------------------------------------ launching
+
+    fun launchItem(item: Item, v: View) {
+        try {
+            when (item.type) {
+                "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.let {
+                    item.pkg?.let { p -> store.bumpLaunch(p) }
+                    AppRepo.launch(this, it, v)
+                }
+                "shortcut" -> {
+                    val b = android.app.ActivityOptions.makeScaleUpAnimation(v, 0, 0, v.width, v.height).toBundle()
+                    AppRepo.launcherApps(this).startShortcut(item.pkg!!, item.sid!!, AppRepo.rectOf(v), b, AppRepo.userByKey(this, item.user))
+                }
+                "legacy" -> startActivity(Intent.parseUri(item.uri, 0).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "launch failed", e)
+            toast("Can't open that")
+        }
+    }
+
+    // ------------------------------------------------------------------ opening things
+
+    fun openUrl(url: String) {
+        val uri = Uri.parse(url)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(CHROME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+            try { startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { toast("Can't open that") }
+        }
+    }
+
+    // ------------------------------------------------------------------ search, notifications, wallpaper
+
+    private fun openGoogleSearch() {
+        startFirst(listOf(
+            Intent("android.search.action.GLOBAL_SEARCH").setPackage(GSA),
+            Intent(Intent.ACTION_WEB_SEARCH).setPackage(GSA),
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+        ))
+    }
+
+    private fun openVoiceSearch() {
+        startFirst(listOf(
+            Intent(RecognizerIntent.ACTION_WEB_SEARCH).setPackage(GSA),
+            Intent("android.intent.action.VOICE_COMMAND").setPackage(GSA),
+            Intent(RecognizerIntent.ACTION_WEB_SEARCH),
+            Intent("android.intent.action.VOICE_ASSIST")
+        ))
+    }
+
+    /**
+     * Opens the Lens camera, or null when the Google app or Lens is missing or turned off. The Lens app is only a door
+     * into the Google app, so both are needed. (Opening google://lens ourselves fails: Lens closes it at once.)
+     */
+    private fun lensIntent(): Intent? {
+        if (packageManager.getLaunchIntentForPackage(GSA) == null) return null
+        return packageManager.getLaunchIntentForPackage(LENS)
+    }
+
+    private fun refreshLens() { lensIcon.visibility = if (lensIntent() != null) View.VISIBLE else View.GONE }
+
+    private fun openLens() {
+        val i = lensIntent()
+        if (i == null) refreshLens() else startFirst(listOf(i), "Google Lens isn't available")
+    }
+
+    private fun startFirst(tries: List<Intent>, sorry: String = "Google search isn't available"): Boolean {
+        for (i in tries) {
+            try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return true } catch (e: Exception) { Log.w(TAG, "intent failed: $i", e) }
+        }
+        toast(sorry)
+        return false
+    }
+
+    /** Opens Samsung's Wallpaper and style screen, as One UI Home does; falls back to picking a photo. */
+    private fun openWallpaper() {
+        val tries = listOf(
+            Intent("com.samsung.intent.action.WALLPAPER_SETTING"),
+            Intent().setComponent(ComponentName("com.samsung.android.app.dressroom", "com.samsung.android.app.dressroom.presentation.settings.WallpaperSettingActivity"))
+        )
+        for (i in tries) {
+            try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) { Log.w(TAG, "wallpaper intent failed: $i", e) }
+        }
+        val pick = Intent(Intent.ACTION_PICK).setType("image/*")
+        try {
+            // go straight to Samsung Gallery so no unrelated app shows up in a chooser
+            startActivityForResult(Intent(pick).setPackage("com.sec.android.gallery3d"), REQ_WALL)
+        } catch (_: Exception) {
+            try { startActivityForResult(pick, REQ_WALL) } catch (_: Exception) { toast("Can't open wallpapers") }
+        }
+    }
+
+    private fun expandNotifications() {
+        try {
+            val sb = getSystemService("statusbar")
+            Class.forName("android.app.StatusBarManager").getMethod("expandNotificationsPanel").invoke(sb)
+        } catch (e: Throwable) {
+            Log.w(TAG, "expand failed", e)
+            toast("Couldn't open notifications")
+        }
+    }
+
+    private fun askUsageOnce() {
+        if (isFinishing || isDestroyed || !resumed) return
+        if (Rank.hasUsageAccess(this) || store.usageAsked) return
+        store.usageAsked = true
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Usage access")
+            .setMessage("Tiffin can size your tiles by today's screen time for each app. If you skip this, it counts how often you open each app from the launcher instead.")
+            .setPositiveButton("Open settings") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:$packageName")))
+                } catch (_: Exception) {
+                    try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) { toast("Can't open settings") }
+                }
+            }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ HomeRoot.Listener
+
+    override fun onTouchStart() = drawer.finishClosing()
+    override fun gesturesEnabled() = menuCard == null && !drawer.isOpen
+    override fun onSwipeUpStart() { drawer.dragFromHome(0f) }
+    override fun onSwipeUpMove(dy: Float) { drawer.dragFromHome(dy) }
+    override fun onSwipeUpEnd(dy: Float, vy: Float) {
+        // a flick decides by its direction; a slow drag by how far it went
+        val open = if (vy < -900f) true else if (vy > 900f) false else -dy > root.height * 0.18f
+        drawer.settle(open, -vy)
+    }
+    override fun onSwipeDown() { expandNotifications() }
+    override fun onSwipeRight() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastDiscover < 900) return
+        lastDiscover = now
+        if (!feed.openDiscoverApp()) toast("Google app not found")
+    }
+    private var lastDiscover = 0L
+    override fun onEmptyLongPress(x: Float, y: Float) {
+        val rl = IntArray(2); root.getLocationOnScreen(rl)
+        val r = Rect(rl[0] + x.toInt(), rl[1] + y.toInt(), rl[0] + x.toInt(), rl[1] + y.toInt())
+        showMenu(r, listOf(
+            MenuEntry("Widgets") { pickWidget() },
+            MenuEntry("Add app") { pickApp("Add to home screen") { e -> addToHome(e) } },
+            MenuEntry("Remove from home") { pickRemove() },
+            MenuEntry("Wallpaper") { openWallpaper() },
+            MenuEntry("Launcher settings") { openSettings(SettingsActivity.MAIN) }
+        ))
+    }
+    private var lastAdminAsk = 0L
+    override fun onEmptyDoubleTap() {
+        val svc = SleepService.instance
+        if (svc != null) {
+            svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+            return
+        }
+        if (Flavor.explainSleep(this)) return
+        // First use: the user switches the helper on once in Accessibility settings.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastAdminAsk < 3000) return
+        lastAdminAsk = now
+        Toast.makeText(this, "Turn on Tiffin in Accessibility to enable double tap to sleep", Toast.LENGTH_LONG).show()
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+    override fun placing() = false
+    override fun onPlaceTap(x: Float, y: Float) {}
+
+    private fun openSettings(page: String) { startActivity(SettingsActivity.of(this, page)) }
+
+    // ------------------------------------------------------------------ ShelfDrawer.Host
+
+    override fun onDrawerApp(e: AppEntry, v: View, at: Rect) {
+        store.bumpLaunch(e.pkg)
+        AppRepo.launch(this, e, v, at)
+    }
+
+    override fun onDrawerAppMenu(e: AppEntry, anchor: Rect) {
+        val entries = shortcutEntries(e, null)
+        uninstallEntry(e)?.let { entries.add(it) }
+        widgetsEntry(e)?.let { entries.add(it) }
+        entries.add(MenuEntry("Add to home") { addToHome(e) })
+        entries.add(MenuEntry("Move to shelf") { shelfMenu(e, anchor) })
+        entries.add(MenuEntry("Hide") { hideApp(e) })
+        entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
+        showMenu(anchor, entries, e.label)
+    }
+
+    private fun shelfMenu(e: AppEntry, anchor: Rect) {
+        val now = drawer.model.shelfOf(e)
+        val entries = ArrayList<MenuEntry>()
+        for (s in drawer.model.shelves) {
+            if (s.id == ShelfModel.MOST) continue
+            entries.add(MenuEntry(if (s.id == now) "${s.name}  ✓" else s.name) {
+                if (s.id != now) {
+                    drawer.model.moveApp(e, s.id)
+                    drawer.rebuild()
+                    toast("${e.label} moved to ${s.name}")
+                }
+            })
+        }
+        entries.add(MenuEntry("", sep = true))
+        entries.add(MenuEntry("New shelf…") {
+            askName("New shelf", "", "Create") { name ->
+                val s = drawer.model.add(name)
+                drawer.model.moveApp(e, s.id)
+                drawer.rebuild()
+                toast("${e.label} moved to $name")
+            }
+        })
+        showMenu(anchor, entries, "Move to shelf")
+    }
+
+    override fun onShelfMenu(ui: ShelfUi, anchor: Rect) {
+        val s = ui.shelf
+        val order = drawer.shownOrder()
+        val at = order.indexOf(s.id)
+        val entries = ArrayList<MenuEntry>()
+        entries.add(MenuEntry("Rename") { askName("Rename shelf", s.name, "Save") { drawer.model.rename(s.id, it); drawer.rebuild() } })
+        if (at > 0) entries.add(MenuEntry("Move up") { drawer.model.move(s.id, true, order); drawer.rebuild() })
+        if (at in 0 until order.size - 1) entries.add(MenuEntry("Move down") { drawer.model.move(s.id, false, order); drawer.rebuild() })
+        entries.add(MenuEntry("Hide") {
+            drawer.model.setHidden(s.id, true); drawer.rebuild()
+            toast("${s.name} is hidden. Bring it back in Drawer settings")
+        })
+        if (s.id != ShelfModel.MOST && s.id != ShelfModel.UTILITIES) entries.add(MenuEntry("Delete") {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Delete ${s.name}?")
+                .setMessage("Its apps go back to the shelves they came from, or to Utilities. No app is uninstalled.")
+                .setPositiveButton("Delete") { _, _ -> drawer.model.delete(s.id); drawer.rebuild() }
+                .setNegativeButton("Cancel", null)
+                .show()
+        })
+        entries.add(MenuEntry("", sep = true))
+        entries.add(MenuEntry("New shelf") { onNewShelf() })
+        showMenu(anchor, entries, s.name)
+    }
+
+    override fun onNewShelf() {
+        askName("New shelf", "", "Create") { name ->
+            val s = drawer.model.add(name)
+            drawer.rebuild()
+            drawer.goTo(s.id, false)
+            toast("Long-press an app and choose Move to shelf to fill $name")
+        }
+    }
+
+    private fun askName(title: String, now: String, action: String, onName: (String) -> Unit) {
+        val box = FrameLayout(this).apply { setPadding(dpi(24), dpi(8), dpi(24), 0) }
+        val input = EditText(this).apply {
+            setSingleLine(true)
+            hint = "Shelf name"
+            setText(now)
+            setSelectAllOnFocus(true)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(24))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        box.addView(input, FrameLayout.LayoutParams(-1, -2))
+        val dialog = MaterialAlertDialogBuilder(this).setTitle(title).setView(box)
+            .setPositiveButton(action) { _, _ -> input.text.toString().trim().let { if (it.isNotEmpty()) onName(it) } }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        input.requestFocus()
+    }
+
+    override fun onDrawerSettings() { keepDrawer = true; openSettings(SettingsActivity.DRAWER) }
+
+    /** Contacts are asked for once, with a short explanation. Saying no simply leaves contacts out of search. */
+    override fun onSearchTapped() {
+        if (store.contactsAsked || Search.canReadContacts(this)) return
+        store.contactsAsked = true
+        if (Flavor.explainContacts(this)) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Search your contacts too?")
+            .setMessage("Tiffin can show people from your contacts next to your apps. Names are only read on this phone, while you search. If you say no, search simply leaves contacts out.")
+            .setPositiveButton("Continue") { _, _ -> requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS) }
+            .setNegativeButton("No thanks", null)
+            .show()
+    }
+
+    override fun onHit(h: Hit) {
+        when (h) {
+            is Hit.Answer -> {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("Answer", h.copy))
+                toast("Copied")
+            }
+            is Hit.App -> { store.bumpLaunch(h.e.pkg); AppRepo.launch(this, h.e, null) }
+            is Hit.Person -> launchFirst(Intent(Intent.ACTION_VIEW, h.uri))
+            is Hit.Web -> {
+                val q = Uri.encode(h.query)
+                if (h.play) launchFirst(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=$q&c=apps")).setPackage("com.android.vending"),
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=$q&c=apps"))
+                ) else launchFirst(
+                    Intent(Intent.ACTION_WEB_SEARCH).setPackage(GSA).putExtra(android.app.SearchManager.QUERY, h.query),
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q"))
+                )
+            }
+            else -> {}
+        }
+    }
+
+    override fun onDrawerProgress(p: Float) {
+        val layer = if (p > 0f && p < 1f) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (content.layerType != layer) content.setLayerType(layer, null)
+        content.alpha = 1f - p
+        content.scaleX = 1f - 0.04f * p
+        content.scaleY = 1f - 0.04f * p
+        val vis = if (p >= 1f) View.INVISIBLE else View.VISIBLE
+        if (content.visibility != vis) content.visibility = vis
+    }
+
+    override fun onDrawerOpened() { applyBars() }
+    override fun onDrawerClosed() {
+        applyBars()
+        // changes that arrived while the drawer covered the home screen
+        if (store.version != builtVersion) populate(false)
+    }
+
+    // ------------------------------------------------------------------ glass menus
+
+    private fun showMenu(anchor: Rect, entries: List<MenuEntry>, title: String? = null) {
+        dismissMenu()
+        // over the drawer the menu is always dark glass, whatever the wallpaper
+        val look = if (drawer.isOpen) Look(false) else this.look
+        val rl = IntArray(2); root.getLocationOnScreen(rl)
+        val scrim = View(this).apply { isClickable = true; setOnClickListener { dismissMenu() } }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dpi(8), 0, dpi(8)) }
+        if (title != null) list.addView(TextView(this).apply {
+            text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); typeface = Fonts.sansMedium; setTextColor(look.sub)
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dpi(18), dpi(6), dpi(18), dpi(6))
+        }, LinearLayout.LayoutParams(-1, -2))
+        for (e in entries) {
+            if (e.sep) {
+                list.addView(View(this).apply { setBackgroundColor(look.faint) },
+                    LinearLayout.LayoutParams(-1, 1).apply { setMargins(dpi(16), dpi(6), dpi(16), dpi(6)) })
+                continue
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dpi(18), 0, dpi(18), 0)
+                background = ripple(look.text, null, rect(Color.WHITE, 0f))
+                setOnClickListener { dismissMenu(); e.action() }
+            }
+            if (e.icon != null) row.addView(ImageView(this).apply { setImageDrawable(e.icon) },
+                LinearLayout.LayoutParams(dpi(24), dpi(24)).apply { rightMargin = dpi(14) })
+            row.addView(TextView(this).apply {
+                text = e.label; setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); typeface = Fonts.sans; setTextColor(look.text)
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            list.addView(row, LinearLayout.LayoutParams(-1, dpi(46)))
+        }
+        val card = android.widget.ScrollView(this).apply {
+            background = GlassDrawable(look, dp(22f), strong = true)
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) { outline.setRoundRect(0, 0, view.width, view.height, dp(22f)) }
+            }
+            clipToOutline = true
+            addView(list, FrameLayout.LayoutParams(-1, -2))
+        }
+        val w = dpi(248)
+        val rootW = root.width; val rootH = root.height
+        // above the keyboard when it is open, so every row can be scrolled to
+        val keyboard = root.rootWindowInsets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
+        val top = sysTop + dpi(8); val bottom = rootH - max(sysBottom, keyboard) - dpi(8)
+        list.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val h = min(list.measuredHeight, bottom - top)
+        if (list.measuredHeight > h) { card.isVerticalFadingEdgeEnabled = true; card.setFadingEdgeLength(dpi(56)) }
+        overlay.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay.addView(card, FrameLayout.LayoutParams(w, h))
+        val x = (anchor.centerX() - rl[0] - w / 2).coerceIn(dpi(12), max(dpi(12), rootW - w - dpi(12)))
+        var y = anchor.bottom - rl[1] + dpi(8)
+        if (y + h > bottom) y = anchor.top - rl[1] - h - dpi(8)
+        y = y.coerceIn(top, max(top, bottom - h))
+        card.x = x.toFloat(); card.y = y.toFloat()
+        card.alpha = 0f; card.scaleX = 0.92f; card.scaleY = 0.92f
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(120).start()
+        menuCard = card; menuScrim = scrim
+    }
+
+    private fun dismissMenu() {
+        menuCard?.let { overlay.removeView(it) }
+        menuScrim?.let { overlay.removeView(it) }
+        menuCard = null; menuScrim = null
+    }
+
+    /** The app's own shortcuts, as One UI Home shows them, followed by a divider. */
+    private fun shortcutEntries(e: AppEntry, v: View?): ArrayList<MenuEntry> {
+        val out = ArrayList<MenuEntry>()
+        for (s in AppRepo.shortcuts(this, e.pkg, e.user))
+            out.add(MenuEntry(s.shortLabel?.toString() ?: s.id, readable(AppRepo.shortcutIcon(this, s))) { AppRepo.startShortcut(this, s, v ?: content) })
+        if (out.isNotEmpty()) out.add(MenuEntry("", sep = true))
+        return out
+    }
+
+    /** Shortcut icons that would vanish on the menu glass (black glyphs on dark, white on light) get a contrasting plate. */
+    private fun readable(d: Drawable?): Drawable? {
+        if (d == null) return null
+        val dark = drawer.isOpen || !look.light
+        val n = 24
+        val b = android.graphics.Bitmap.createBitmap(n, n, android.graphics.Bitmap.Config.ARGB_8888)
+        val old = Rect(d.bounds)
+        d.setBounds(0, 0, n, n); d.draw(android.graphics.Canvas(b)); d.bounds = old
+        val px = IntArray(n * n); b.getPixels(px, 0, n, 0, 0, n, n)
+        val seen = px.filter { Color.alpha(it) > 128 }
+        if (seen.isEmpty()) return d
+        // enough pixels of its own that stand out from the menu: leave it alone
+        val clear = seen.count { val l = Color.luminance(it); if (dark) l > 0.12f else l < 0.6f }
+        if (clear > seen.size * 0.15f) return d
+        val plate = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (dark) 0xFFF2F2F4.toInt() else 0xFF3A3A40.toInt()) }
+        return android.graphics.drawable.LayerDrawable(arrayOf(plate, android.graphics.drawable.InsetDrawable(d, 0.17f)))
+    }
+
+    /** Null for system apps, which can't be uninstalled. */
+    private fun uninstallEntry(e: AppEntry): MenuEntry? {
+        if (e.info.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0) return null
+        return MenuEntry("Uninstall") {
+            launchFirst(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", e.pkg, null)).putExtra(Intent.EXTRA_USER, e.user))
+        }
+    }
+
+    /** Null when the app has no widgets. */
+    private fun widgetsEntry(e: AppEntry): MenuEntry? {
+        val any = try { awm.getInstalledProvidersForPackage(e.pkg, e.user).isNotEmpty() } catch (_: Exception) { false }
+        return if (any) MenuEntry("Widgets") { pickWidget(e) } else null
+    }
+
+    private fun hideApp(e: AppEntry, item: Item? = null) {
+        store.setHidden(e.key, true)
+        if (item != null) removeItem(item)
+        drawer.rebuild()
+        toast("${e.label} is hidden. Unhide it in Drawer settings > Hidden apps")
+    }
+
+    private fun homeMenu(item: Item, v: View) {
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val anchor = AppRepo.rectOf(v)
+        val e = if (item.type == "app") AppRepo.find(item.pkg, item.cls, item.user) else null
+        val entries = if (e != null) shortcutEntries(e, v) else ArrayList()
+        if (e != null) {
+            uninstallEntry(e)?.let { entries.add(it) }
+            widgetsEntry(e)?.let { entries.add(it) }
+        }
+        entries.add(MenuEntry("Remove from home") { removeItem(item) })
+        if (item.type == "app") entries.add(MenuEntry("Pin size") {
+            fun size(label: String, tier: Int?): MenuEntry {
+                val on = if (tier == null) !item.pinned else item.pinned && item.tier == tier
+                return MenuEntry(if (on) "$label  ✓" else label) { pinSize(item, tier) }
+            }
+            showMenu(anchor, listOf(size("Big", 2), size("Medium", 1), size("Small", 0), size("Automatic, by use", null)), "Pin size")
+        })
+        if (e != null) {
+            entries.add(MenuEntry("Hide") { hideApp(e, item) })
+            entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
+        }
+        showMenu(anchor, entries, labelFor(item).ifEmpty { null })
+    }
+
+    private fun dockMenu(item: Item, slot: Int, v: View) {
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val e = if (item.type == "app") AppRepo.find(item.pkg, item.cls, item.user) else null
+        val entries = if (e != null) shortcutEntries(e, v) else ArrayList()
+        if (e != null) {
+            uninstallEntry(e)?.let { entries.add(it) }
+            widgetsEntry(e)?.let { entries.add(it) }
+        }
+        entries.add(MenuEntry("Replace in dock") { pickApp("Replace in dock") { r -> store.items.remove(item); placeApp(r, "dock", slot) } })
+        entries.add(MenuEntry("Remove from dock") { removeItem(item) })
+        if (e != null) {
+            entries.add(MenuEntry("Hide") { hideApp(e, item) })
+            entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
+        }
+        showMenu(AppRepo.rectOf(v), entries, labelFor(item).ifEmpty { null })
+    }
+
+    private fun widgetMenu(item: Item, v: View) {
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        showMenu(AppRepo.rectOf(v), listOf(
+            MenuEntry("Resize") { pickWidgetSize { sx, sy -> item.spanX = sx; item.spanY = sy; commitRebuild() } },
+            MenuEntry("Remove") { removeItem(item) }
+        ))
+    }
+
+    private fun removeItem(item: Item) {
+        store.items.remove(item)
+        try {
+            when (item.type) {
+                "widget" -> { host.deleteAppWidgetId(item.widgetId); widgetViews.remove(item.widgetId)?.let { (it.parent as? ViewGroup)?.removeView(it) } }
+                "legacy" -> item.icon?.let { File(filesDir, it).delete() }
+                "shortcut" -> {
+                    val keep = store.items.filter { it.type == "shortcut" && it.pkg == item.pkg && it.user == item.user }.mapNotNull { it.sid }
+                    AppRepo.launcherApps(this).pinShortcuts(item.pkg!!, keep, AppRepo.userByKey(this, item.user))
+                }
+            }
+        } catch (_: Exception) {}
+        commitRebuild()
+    }
+
+    // ------------------------------------------------------------------ adding things
+
+    private fun addToHome(e: AppEntry) {
+        if (store.homeItems().any { it.type == "app" && it.pkg == e.pkg && it.user == e.serial }) { toast("Already on the home screen"); return }
+        val it = Item(store.nextId(), "app", "home", 0, 0).apply { pkg = e.pkg; cls = e.cls; user = e.serial; tier = 0; base = 0 }
+        store.items.add(it)
+        commitRebuild()
+    }
+
+    private fun placeApp(e: AppEntry, container: String, slot: Int) {
+        store.items.removeAll { it.container == container && it.col == slot && container == "dock" }
+        val it = Item(store.nextId(), "app", container, slot, 0).apply { pkg = e.pkg; cls = e.cls; user = e.serial }
+        store.items.add(it)
+        commitRebuild()
+    }
+
+    private fun pickApp(title: String, onPick: (AppEntry) -> Unit) {
+        val rows = AppRepo.visible(store).map { PickRow(it.key, it.label, null, IconCache.forApp(this, it, pal, store.themed)) }
+        showPicker(this, pal, title, rows, false) { sel -> AppRepo.findByKey(sel.firstOrNull())?.let(onPick) }
+    }
+
+    private fun pickRemove() {
+        val homes = store.homeItems().filter { it.type != "widget" }
+        if (homes.isEmpty()) { toast("Nothing to remove"); return }
+        val rows = homes.map { PickRow(it.id.toString(), labelFor(it), null, iconFor(it)) }
+        showPicker(this, pal, "Remove from home", rows, true, emptySet(), "Remove") { sel ->
+            val ids = sel.mapNotNull { it.toLongOrNull() }.toSet()
+            if (ids.isEmpty()) return@showPicker
+            for (it in homes.filter { x -> x.id in ids }) store.items.remove(it)
+            commitRebuild()
+        }
+    }
+
+    private fun pickWidgetSize(onPick: (Int, Int) -> Unit) {
+        val sizes = listOf(
+            Triple("2x1", "Small", "2 × 1"), Triple("2x2", "Square", "2 × 2"), Triple("4x1", "Wide strip", "4 × 1"),
+            Triple("4x2", "Wide", "4 × 2"), Triple("6x2", "Full width", "6 × 2"), Triple("6x3", "Full width, tall", "6 × 3")
+        )
+        val rows = sizes.map { PickRow(it.first, it.second, it.third) }
+        showPicker(this, pal, "Widget size", rows, false) { sel ->
+            val k = sel.firstOrNull() ?: return@showPicker
+            val p = k.split("x")
+            onPick(p[0].toInt(), p[1].toInt())
+        }
+    }
+
+    private fun pickWidget(e: AppEntry? = null) {
+        showWidgetPicker(this, pal, awm, e?.pkg, e?.label) { p ->
+            // the widget's own size in cells maps straight onto the 6-column home grid; Resize changes it later
+            val (cw, ch) = widgetCells(this, p)
+            pendingSx = cw.coerceIn(1, 6); pendingSy = ch.coerceIn(1, 4)
+            if (drawer.isOpen) drawer.close(true)
+            addWidget(p)
+        }
+    }
+
+    private fun addWidget(p: AppWidgetProviderInfo) {
+        val id = host.allocateAppWidgetId()
+        if (awm.bindAppWidgetIdIfAllowed(id, p.provider)) {
+            configureOrPlace(id, p)
+        } else {
+            pendingId = id; pendingProvider = p
+            val i = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, p.provider)
+            try { startActivityForResult(i, REQ_BIND) } catch (e: Exception) { host.deleteAppWidgetId(id); toast("Can't add that widget") }
+        }
+    }
+
+    private fun configureOrPlace(id: Int, p: AppWidgetProviderInfo) {
+        if (p.configure != null) {
+            pendingId = id; pendingProvider = p
+            try { host.startAppWidgetConfigureActivityForResult(this, id, 0, REQ_CONFIG, null) } catch (e: Exception) { placeWidget(id) }
+        } else placeWidget(id)
+    }
+
+    private fun placeWidget(id: Int) {
+        val it = Item(store.nextId(), "widget", "home", 0, 0).apply { spanX = pendingSx; spanY = pendingSy; widgetId = id }
+        store.items.add(it)
+        commitRebuild()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_WALL) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) {
+                Thread {
+                    try {
+                        contentResolver.openInputStream(uri)?.use { WallpaperManager.getInstance(this).setStream(it) }
+                        ui.post { toast("Wallpaper set"); computeWallpaperColors(); applyLook(); applyBars() }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "wallpaper failed", e)
+                        ui.post { toast("Couldn't set that wallpaper") }
+                    }
+                }.start()
+            }
+            return
+        }
+        val id = data?.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingId) ?: pendingId
+        val p = pendingProvider ?: awm.getAppWidgetInfo(id)
+        when (requestCode) {
+            REQ_BIND -> if (resultCode == RESULT_OK && p != null) configureOrPlace(id, p) else if (id >= 0) host.deleteAppWidgetId(id)
+            REQ_CONFIG -> if (resultCode == RESULT_OK && p != null) placeWidget(id) else if (id >= 0) host.deleteAppWidgetId(id)
+        }
+        pendingId = -1; pendingProvider = null
+    }
+
+    // ------------------------------------------------------------------ tappable header
+
+    private val tapViews = ArrayList<View>()
+
+    /** Makes a header view tappable with a light ripple and a brief dim while pressed. */
+    private fun tappable(v: View, onClick: () -> Unit) {
+        v.isClickable = true
+        v.setOnClickListener { onClick() }
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> view.animate().alpha(0.55f).setDuration(70).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate().alpha(1f).setDuration(160).start()
+            }
+            false
+        }
+        tapViews.add(v)
+        restyleTap(v)
+    }
+
+    private fun restyleTap(v: View) {
+        val tint = if (lightWallpaper) 0x33000000 else 0x40FFFFFF
+        val mask = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(10f) }
+        v.background = RippleDrawable(ColorStateList.valueOf(tint), null, mask)
+    }
+
+    private fun restyleTaps() { for (v in tapViews) restyleTap(v) }
+
+    private fun launchFirst(vararg intents: Intent?): Boolean {
+        for (i in intents) {
+            if (i == null) continue
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+                return true
+            } catch (_: Exception) {}
+        }
+        return false
+    }
+
+    private fun openClockAlarms() {
+        // Opens the Clock app on its Alarm tab.
+        if (!launchFirst(Intent(AlarmClock.ACTION_SHOW_ALARMS))) toast("Clock app not found")
+    }
+
+    private fun openCalendarToday() {
+        val uri = Uri.parse("content://com.android.calendar/time/${System.currentTimeMillis()}")
+        val ok = launchFirst(
+            Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.calendar"),
+            Intent(Intent.ACTION_VIEW, uri).setPackage("com.samsung.android.calendar"),
+            Intent(Intent.ACTION_VIEW, uri)
+        )
+        if (!ok) toast("No calendar app found")
+    }
+
+    private fun openWeather() {
+        // Samsung Weather's own launcher entry is disabled on some phones; its samsungweather:// link still opens the app.
+        val samsungLink = Intent(Intent.ACTION_VIEW, Uri.parse("samsungweather://")).setPackage("com.sec.android.daemonapp")
+        val samsung = packageManager.getLaunchIntentForPackage("com.sec.android.daemonapp")
+        val search = Intent(Intent.ACTION_WEB_SEARCH).putExtra(android.app.SearchManager.QUERY, Flavor.weatherSearch(store)).setPackage(GSA)
+        val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(Flavor.weatherSearch(store))))
+        if (!launchFirst(samsungLink, samsung, search, web)) toast("Couldn't open the forecast")
+    }
+
+    private fun openRatesConverter() {
+        val u = Uri.parse("https://www.google.com/search?q=" + Uri.encode(Flavor.ratesSearch(store)))
+        if (!launchFirst(Intent(Intent.ACTION_VIEW, u).setPackage(CHROME), Intent(Intent.ACTION_VIEW, u))) toast("Couldn't open Chrome")
+    }
+
+    // ------------------------------------------------------------------ exchange rates
+
+    private val symbols = mapOf("USD" to "$", "EUR" to "€", "GBP" to "£", "JPY" to "¥", "NGN" to "₦", "INR" to "₹", "KRW" to "₩", "CNY" to "¥", "GHS" to "₵", "KES" to "KSh ")
+
+    private fun renderRates() {
+        val rates = try { store.ratesJson?.let { JSONObject(it) } } catch (_: Exception) { null }
+        val codes = Flavor.lineCurrencies(store)
+        if (codes.isEmpty()) { ratesLine.text = "Hold to choose currencies"; return }
+        val sb = StringBuilder("$1 → ")
+        var first = true
+        for (code in codes) {
+            val v = rates?.optDouble(code, Double.NaN) ?: Double.NaN
+            if (!first) sb.append("  ")
+            first = false
+            sb.append(symbols[code] ?: "$code ").append(if (v.isNaN()) "—" else fmtRate(v))
+        }
+        if (first) sb.append("…")
+        ratesLine.text = sb.toString()
+    }
+
+    private fun fmtRate(v: Double) = when {
+        v >= 1000 -> String.format(Locale.US, "%,.0f", v)
+        v >= 0.1 -> String.format(Locale.US, "%.2f", v)
+        else -> String.format(Locale.US, "%.4f", v)
+    }
+
+    private fun refreshRates(force: Boolean) {
+        renderRates()
+        val stale = System.currentTimeMillis() - store.ratesTs > 3_600_000L
+        if (!force && store.ratesJson != null && !stale) return
+        if (ratesBusy) return
+        ratesBusy = true
+        Thread {
+            try {
+                val j = Net.rates()
+                store.saveRates(j, System.currentTimeMillis())
+                ui.post { renderRates() }
+            } catch (e: Exception) {
+                Log.w(TAG, "rates failed", e)
+                if (force) ui.post { toast("Couldn't refresh rates") }
+            } finally {
+                ratesBusy = false
+            }
+        }.start()
+    }
+
+    // ------------------------------------------------------------------ weather
+
+    private fun showCachedWeather() {
+        val w = Weather.from(store.weatherJson)
+        if (w != null) showWeather(w) else weatherLine.text = "Loading weather…"
+    }
+
+    private fun showWeather(w: Weather) {
+        val cond = when (w.condition()) {
+            "Clear sky", "Clear night" -> "clear"
+            else -> w.condition().lowercase()
+        }
+        val city = w.place.substringBefore(',').trim().ifEmpty { "your area" }
+        weatherLine.text = dotDigits("${w.temp.roundToInt()}° $cond in $city · feels like ${w.feels.roundToInt()}°")
+        renderNotes(w)
+    }
+
+    /** One plain line per warning under the weather line. Nothing is shown when there is nothing to warn about. */
+    private fun renderNotes(w: Weather) {
+        val now = System.currentTimeMillis()
+        // A line on screen stays while the new hour's reading is on its way, so it does not blink every hour.
+        val turning = shownAir != null && weatherBusy && now - w.aqiTime < Weather.HOUR + 60_000L
+        val air = w.airWarning(store.aqiSensitive, if (turning) minOf(now, w.aqiTime + Weather.HOUR - 1) else now)
+        shownAir = air
+        val list = listOfNotNull(w.severe(), air)
+        val key = list.joinToString("|") { it.text } + (if (list.isEmpty()) "" else look.light.toString())
+        if (notesKey == key) return
+        logAir(w)
+        notesKey = key
+        for (i in 0 until notes.childCount) tapViews.remove(notes.getChildAt(i))
+        notes.show(list.map { n ->
+            noticeLine(this, look, n).apply {
+                contentDescription = "${n.text}. Opens the weather app"
+                tappable(this) { openWeather() }
+            }
+        })
+    }
+
+    /** The reading behind the air quality line, its hour, and the rule that showed or hid the line. */
+    private fun logAir(w: Weather) {
+        val on = store.aqiSensitive
+        val now = System.currentTimeMillis()
+        val v = w.aqiAt(now)
+        val at = if (w.aqiTime > 0) java.text.SimpleDateFormat("d MMM HH:mm", Locale.US).format(java.util.Date(w.aqiTime)) else "unknown"
+        val rule = when {
+            v < 0 -> "not from this hour, so no line"
+            v < 101 -> "below 101, so no line"
+            v < 151 -> if (on) "101 to 150 with sensitive groups on, so a line" else "101 to 150 with sensitive groups off, so no line"
+            else -> "151 or more, so a line"
+        }
+        Log.i(TAG, "air quality: us_aqi=${w.aqi}, reading for $at, sensitive groups ${if (on) "on" else "off"}: $rule")
+    }
+
+    /** True once a new hour has begun since the last air quality reading. Tries again every few minutes until it has one. */
+    private fun airDue(w: Weather?): Boolean {
+        val now = System.currentTimeMillis()
+        return w != null && w.aqiAt(now) < 0 && android.os.SystemClock.elapsedRealtime() - airTried >= AIR_RETRY
+    }
+
+    private fun askLocationOnce() {
+        val sp = getSharedPreferences("tiffin", MODE_PRIVATE)
+        if (!hasLocation() && !sp.getBoolean("askedLocation", false)) {
+            sp.edit().putBoolean("askedLocation", true).apply()
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION), REQ_PERM)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERM) refreshWeather(true)
+        if (requestCode == REQ_CONTACTS && Search.canReadContacts(this)) drawer.searchAgain()
+    }
+
+    fun hasLocation() =
+        checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun refreshWeather(force: Boolean) {
+        val cached = Weather.from(store.weatherJson)
+        val fresh = !force && cached != null && System.currentTimeMillis() - cached.ts < 20 * 60_000L && !airDue(cached)
+        val start = !fresh && !weatherBusy
+        if (start) weatherBusy = true
+        if (cached != null) showWeather(cached)
+        if (!start) return
+        airTried = android.os.SystemClock.elapsedRealtime()
+        withLocation { at ->
+            if (at == null) { weatherBusy = false; askedForPlace = true; weatherLine.text = if (hasLocation()) "No location yet · tap to set your city" else "Add your city for weather"; return@withLocation }
+            if (askedForPlace && cached == null) weatherLine.text = "Loading weather…"
+            askedForPlace = false
+            Thread {
+                try {
+                    val lat = at.lat; val lon = at.lon
+                    val place = at.name ?: if (Flavor.PLACE_NAMES) placeName(lat, lon) else "your area"
+                    // Air quality is a separate request. If it fails, the last reading only counts until its hour is over.
+                    val air = try { Net.airQuality(lat, lon) } catch (e: Exception) {
+                        Log.w(TAG, "air quality failed", e)
+                        if (cached != null && cached.aqiAt(System.currentTimeMillis()) >= 0) Air(cached.aqi, cached.aqiTime) else Air.NONE
+                    }
+                    val w = try { Net.weather(lat, lon, place, air) } catch (e: Exception) {
+                        if (cached == null) throw e
+                        Log.w(TAG, "weather failed", e)
+                        cached.withAir(air)
+                    }
+                    store.weatherJson = w.toJson()
+                    weatherBusy = false
+                    ui.post { logAir(w); showWeather(w) }
+                } catch (e: Exception) {
+                    Log.w(TAG, "weather failed", e)
+                    weatherBusy = false
+                    ui.post { if (cached == null) weatherLine.text = "Weather unavailable · tap to retry" else showWeather(cached) }
+                }
+            }.start()
+        }
+    }
+
+    /** Where the phone is, or the place the flavor falls back to. Null when neither is known. */
+    private fun withLocation(cb: (Place?) -> Unit) {
+        if (hasLocation()) {
+            try {
+                val lm = getSystemService(LocationManager::class.java)
+                var best: Location? = null
+                for (p in lm.getProviders(true)) {
+                    try {
+                        val l = lm.getLastKnownLocation(p)
+                        if (l != null && (best == null || l.time > best.time)) best = l
+                    } catch (_: SecurityException) {}
+                }
+                val fresh = best != null && System.currentTimeMillis() - best.time < 3 * 3_600_000L
+                if (fresh) { cb(Place(best!!.latitude, best.longitude, null)); return }
+                val provider = listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER).firstOrNull {
+                    try { lm.isProviderEnabled(it) } catch (_: Exception) { false }
+                }
+                if (provider != null) {
+                    val cs = CancellationSignal()
+                    var answered = false
+                    val answer = { loc: Location? ->
+                        if (!answered) {
+                            answered = true
+                            when {
+                                loc != null -> cb(Place(loc.latitude, loc.longitude, null))
+                                best != null -> cb(Place(best.latitude, best.longitude, null))
+                                else -> cb(Flavor.place(store))
+                            }
+                        }
+                    }
+                    // Android does not call back after a cancel, so the timeout has to answer itself.
+                    ui.postDelayed({ cs.cancel(); answer(null) }, 15_000)
+                    lm.getCurrentLocation(provider, cs, mainExecutor) { answer(it) }
+                    return
+                }
+                if (best != null) { cb(Place(best.latitude, best.longitude, null)); return }
+            } catch (e: Exception) {
+                Log.w(TAG, "location failed", e)
+            }
+        }
+        cb(Flavor.place(store))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun placeName(lat: Double, lon: Double): String = try {
+        val a = Geocoder(this, Locale.getDefault()).getFromLocation(lat, lon, 1)?.firstOrNull()
+        val city = a?.locality ?: a?.subAdminArea ?: a?.adminArea
+        listOfNotNull(city, a?.countryName).joinToString(", ").ifEmpty { "Current location" }
+    } catch (_: Exception) {
+        "Current location"
+    }
+}

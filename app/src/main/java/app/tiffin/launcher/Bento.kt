@@ -1,0 +1,384 @@
+package app.tiffin.launcher
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.text.TextPaint
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.PathInterpolator
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/** One tile of see-through glass: small (icon), medium (icon + name), big (icon, name, usage) or the wide centre tile. */
+class TileView(ctx: Context, private var look: Look) : View(ctx) {
+    companion object {
+        const val SMALL = 0
+        const val MEDIUM = 1
+        const val BIG = 2
+        const val CENTRE = 3
+        const val RECT = 0
+        const val COOKIE = 1
+        const val CLOVER = 2
+        const val SOFT = 3
+        private const val N = 220
+    }
+
+    var icon: Drawable? = null
+        set(v) { if (field !== v) { field = v; invalidate() } }
+    var label: String = ""
+        set(v) { if (field != v) { field = v; invalidate() } }
+    var usage: String = ""
+        set(v) { if (field != v) { field = v; invalidate() } }
+    var pinned = false
+        set(v) { if (field != v) { field = v; invalidate() } }
+
+    private var mode = SMALL
+    private var prevMode = SMALL
+    private var contentT = 1f
+    private var kind = RECT
+    private var fromKind = RECT
+    private var shapeT = 1f
+    private var painter = GlassPainter(look)
+    private val path = Path()
+    private var pw = -1; private var ph = -1; private var pk = -1; private var pf = -1; private var pt = -1f
+    private val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var anim: ValueAnimator? = null
+    private var shapeAnim: ValueAnimator? = null
+    private val sp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics) }
+
+    init {
+        isClickable = true
+        isLongClickable = true
+    }
+
+    fun applyLook(l: Look) { look = l; painter = GlassPainter(l); invalidate() }
+
+    fun tierMode() = mode
+
+    /** Sets the tile's kind and shape; animates the content and shape change when asked. */
+    fun setTier(newMode: Int, newKind: Int, animate: Boolean) {
+        if (newMode == mode && newKind == kind) return
+        if (newMode != mode) {
+            anim?.cancel()
+            if (animate && width > 0) {
+                prevMode = mode; mode = newMode; contentT = 0f
+                anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 420
+                    addUpdateListener { contentT = it.animatedValue as Float; invalidate() }
+                    start()
+                }
+            } else { prevMode = newMode; mode = newMode; contentT = 1f }
+        }
+        if (newKind != kind) {
+            shapeAnim?.cancel()
+            if (animate && width > 0) {
+                fromKind = kind; kind = newKind; shapeT = 0f
+                shapeAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 520
+                    addUpdateListener { shapeT = it.animatedValue as Float; invalidate() }
+                    start()
+                }
+            } else { fromKind = newKind; kind = newKind; shapeT = 1f }
+        }
+        invalidate()
+    }
+
+    override fun setPressed(pressed: Boolean) {
+        val was = isPressed
+        super.setPressed(pressed)
+        if (was != pressed) pressShrink(pressed)
+    }
+
+    private fun superR(th: Double, a: Float, b: Float, n: Double): Double {
+        val c = abs(cos(th)).pow(n) / a.toDouble().pow(n)
+        val s = abs(sin(th)).pow(n) / b.toDouble().pow(n)
+        return (c + s).pow(-1.0 / n)
+    }
+
+    private fun roundRectR(th: Double, a: Float, b: Float, rad: Float): Double {
+        val dx = cos(th); val dy = sin(th)
+        val rx = if (abs(dx) < 1e-9) Double.MAX_VALUE else a / abs(dx)
+        val ry = if (abs(dy) < 1e-9) Double.MAX_VALUE else b / abs(dy)
+        val r0 = min(rx, ry)
+        val hx = abs(dx) * r0; val hy = abs(dy) * r0
+        if (hx <= a - rad || hy <= b - rad) return r0
+        val cx = (a - rad).toDouble(); val cy = (b - rad).toDouble()
+        val d = abs(dx) * cx + abs(dy) * cy
+        val disc = d * d - (cx * cx + cy * cy - rad.toDouble() * rad)
+        return d + sqrt(maxOf(0.0, disc))
+    }
+
+    private fun radial(k: Int, th: Double, a: Float, b: Float, rad: Float): Double = when (k) {
+        COOKIE -> superR(th, a, b, 2.8) * (1 + 0.045 * cos(9 * th)) / 1.045
+        CLOVER -> superR(th, a, b, 2.3) * (1 - 0.11 * cos(4 * th)) / 1.11
+        SOFT -> superR(th, a, b, 4.2)
+        else -> roundRectR(th, a, b, rad)
+    }
+
+    private fun buildPath() {
+        val w = width; val h = height
+        if (w == pw && h == ph && kind == pk && fromKind == pf && shapeT == pt) return
+        pw = w; ph = h; pk = kind; pf = fromKind; pt = shapeT
+        path.reset()
+        val inset = 1f
+        val a = w / 2f - inset; val b = h / 2f - inset
+        val rad = context.dp(if (mode == BIG) 22f else 18f).coerceAtMost(min(a, b))
+        if (kind == RECT && shapeT >= 1f) {
+            path.addRoundRect(inset, inset, w - inset, h - inset, rad, rad, Path.Direction.CW)
+            return
+        }
+        val cx = w / 2f; val cy = h / 2f
+        for (i in 0 until N) {
+            val th = i * 2 * Math.PI / N
+            val r1 = radial(kind, th, a, b, rad)
+            val r = if (shapeT < 1f) radial(fromKind, th, a, b, rad) * (1 - shapeT) + r1 * shapeT else r1
+            val x = cx + (r * cos(th)).toFloat(); val y = cy + (r * sin(th)).toFloat()
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (width == 0) return
+        buildPath()
+        painter.draw(c, path, width.toFloat(), height.toFloat())
+        if (isPressed) { fill.color = look.press; c.drawPath(path, fill) }
+        if (contentT < 1f) {
+            val n = c.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(), ((1 - contentT) * 255).toInt())
+            drawContent(c, prevMode); c.restoreToCount(n)
+            val m = c.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(), (contentT * 255).toInt())
+            drawContent(c, mode); c.restoreToCount(m)
+        } else drawContent(c, mode)
+        if (pinned) {
+            fill.color = look.text
+            c.drawCircle(width - context.dp(14f), context.dp(14f), context.dp(3f), fill)
+        }
+    }
+
+    private fun text(c: Canvas, s: String, x: Float, baseline: Float, size: Float, color: Int, tf: android.graphics.Typeface, center: Boolean, maxW: Float) {
+        tp.typeface = tf; tp.textSize = sp(size); tp.color = color
+        tp.setShadowLayer(context.dp(3f), 0f, context.dp(1f), look.shadow)
+        tp.textAlign = if (center) Paint.Align.CENTER else Paint.Align.LEFT
+        val t = TextUtils.ellipsize(s, tp, maxW, TextUtils.TruncateAt.END).toString()
+        c.drawText(t, x, baseline, tp)
+    }
+
+    private fun drawIcon(c: Canvas, cx: Float, cy: Float, size: Float) {
+        val d = icon ?: return
+        val h = size / 2
+        d.setBounds((cx - h).toInt(), (cy - h).toInt(), (cx + h).toInt(), (cy + h).toInt())
+        d.draw(c)
+    }
+
+    private fun drawContent(c: Canvas, m: Int) {
+        val w = width.toFloat(); val h = height.toFloat()
+        when (m) {
+            SMALL -> drawIcon(c, w / 2, h / 2, min(w, h) * 0.58f)
+            MEDIUM, CENTRE -> {
+                val sz = if (m == CENTRE) context.dp(26f) else min(h * 0.46f, context.dp(40f))
+                val pad = context.dp(12f)
+                if (m == CENTRE && icon == null) drawPlus(c, pad + sz / 2, h / 2, sz) else drawIcon(c, pad + sz / 2, h / 2, sz)
+                val tx = pad + sz + context.dp(8f)
+                val size = 13f
+                tp.typeface = Fonts.sansMedium; tp.textSize = sp(size)
+                val maxW = w - tx - pad * 0.6f
+                val fm = tp.fontMetrics
+                val lh = fm.descent - fm.ascent
+                // wrap onto two lines at a word boundary instead of ellipsising ("Google Play")
+                var l1 = label; var l2 = ""
+                if (tp.measureText(label) > maxW && label.contains(' ')) {
+                    val words = label.split(' ')
+                    var cut = 1
+                    while (cut < words.size - 1 && tp.measureText(words.subList(0, cut + 1).joinToString(" ")) <= maxW) cut++
+                    l1 = words.subList(0, cut).joinToString(" "); l2 = words.subList(cut, words.size).joinToString(" ")
+                }
+                if (l2.isEmpty()) text(c, l1, tx, h / 2 - (fm.ascent + fm.descent) / 2, size, look.text, Fonts.sansMedium, false, maxW)
+                else {
+                    val b1 = h / 2 - lh / 2 - fm.ascent
+                    text(c, l1, tx, b1, size, look.text, Fonts.sansMedium, false, maxW)
+                    text(c, l2, tx, b1 + lh, size, look.text, Fonts.sansMedium, false, maxW)
+                }
+            }
+            BIG -> {
+                val sz = min(w, h) * 0.42f
+                drawIcon(c, w / 2, h * 0.36f, sz)
+                text(c, label, w / 2, h * 0.70f, 14f, look.text, Fonts.sansMedium, true, w - context.dp(24f))
+                if (usage.isNotEmpty()) text(c, usage, w / 2, h * 0.70f + sp(19f), 14f, look.sub, Fonts.dot(context), true, w - context.dp(24f))
+            }
+        }
+    }
+
+    private fun drawPlus(c: Canvas, cx: Float, cy: Float, size: Float) {
+        fill.style = Paint.Style.STROKE
+        fill.color = look.text
+        fill.strokeWidth = context.dp(2.4f)
+        fill.strokeCap = Paint.Cap.ROUND
+        fill.setShadowLayer(context.dp(3f), 0f, context.dp(1f), look.shadow)
+        val r = size * 0.3f
+        c.drawLine(cx - r, cy, cx + r, cy, fill)
+        c.drawLine(cx, cy - r, cx, cy + r, fill)
+        fill.clearShadowLayer()
+        fill.style = Paint.Style.FILL
+    }
+}
+
+/** What goes into the grid: a view that is [sx] columns by [sy] rows. */
+class BentoEntry(val key: String, val view: View, val sx: Int, val sy: Int, val reserved: Boolean = false, val widget: Boolean = false)
+
+/** A 6-column grid that packs tiles of different sizes and glides them into new places. */
+class BentoView(ctx: Context) : ViewGroup(ctx) {
+    companion object { const val COLS = 6 }
+
+    private val gap = ctx.dp(6f)
+    private class Slot(val e: BentoEntry) {
+        val from = RectF(); val to = RectF(); val cur = RectF()
+    }
+    private var slots = ArrayList<Slot>()
+    private var pending: List<BentoEntry>? = null
+    private var animator: ValueAnimator? = null
+
+    fun setEntries(list: List<BentoEntry>, animate: Boolean) {
+        if (width == 0 || height == 0) { pending = list; syncChildren(list); return }
+        // Nothing to move when the same views keep the same sizes in the same order.
+        val same = pending == null && list.size == slots.size && list.indices.all { i ->
+            val a = list[i]; val b = slots[i].e
+            a.key == b.key && a.view === b.view && a.sx == b.sx && a.sy == b.sy
+        }
+        if (same) return
+        apply(list, animate)
+    }
+
+    private fun syncChildren(list: List<BentoEntry>) {
+        val keep = list.map { it.view }.toSet()
+        for (i in childCount - 1 downTo 0) if (getChildAt(i) !in keep) removeViewAt(i)
+        for (e in list) if (e.view.parent == null) addView(e.view)
+    }
+
+    /**
+     * First-fit packing with the centre tile reserved near the middle of the bigger tiles, so small tiles that join later
+     * never move it. A short last row is centred. Returns each entry's (col, row); the column can be a fraction.
+     */
+    private fun pack(list: List<BentoEntry>): Pair<Map<BentoEntry, FloatArray>, Int> {
+        val grid = ArrayList<BooleanArray>()
+        fun row(r: Int): BooleanArray { while (grid.size <= r) grid.add(BooleanArray(COLS)); return grid[r] }
+        fun fits(c: Int, r: Int, sx: Int, sy: Int): Boolean {
+            if (c + sx > COLS) return false
+            for (y in r until r + sy) for (x in c until c + sx) if (row(y)[x]) return false
+            return true
+        }
+        fun mark(c: Int, r: Int, sx: Int, sy: Int) { for (y in r until r + sy) for (x in c until c + sx) row(y)[x] = true }
+        val steady = list.filter { it.sx * it.sy > 1 }.sumOf { it.sx * it.sy }
+        val rowsEst = maxOf(1, (steady + COLS - 1) / COLS)
+        val out = LinkedHashMap<BentoEntry, FloatArray>()
+        for (e in list.filter { it.reserved }) {
+            val c = ((COLS - e.sx) / 2).coerceAtLeast(0)
+            val r = ((rowsEst - e.sy) / 2).coerceAtLeast(0)
+            mark(c, r, e.sx, e.sy); out[e] = floatArrayOf(c.toFloat(), r.toFloat())
+        }
+        val rest = list.filter { !it.reserved }
+            .sortedWith(compareBy({ if (it.widget) 0 else 1 }, { -(it.sx * it.sy) }, { -it.sx }))
+        for (e in rest) {
+            var r = 0
+            search@ while (true) {
+                for (c in 0..(COLS - e.sx)) if (fits(c, r, e.sx, e.sy)) { mark(c, r, e.sx, e.sy); out[e] = floatArrayOf(c.toFloat(), r.toFloat()); break@search }
+                r++
+            }
+        }
+        while (grid.isNotEmpty() && grid.last().none { it }) grid.removeAt(grid.size - 1)
+        val last = grid.size - 1
+        if (last > 0) {
+            val inLast = out.entries.filter { it.value[1].toInt() + it.key.sy - 1 == last }
+            val used = inLast.sumOf { it.key.sx }
+            if (used < COLS && inLast.all { it.key.sy == 1 }) {
+                var x = (COLS - used) / 2f
+                for (en in inLast.sortedBy { it.value[0] }) { en.value[0] = x; x += en.key.sx }
+            }
+        }
+        return out to grid.size
+    }
+
+    private fun apply(list: List<BentoEntry>, animate: Boolean) {
+        pending = null
+        syncChildren(list)
+        val (pos, rows) = pack(list)
+        val w = width.toFloat(); val h = height.toFloat()
+        val cellW = (w - gap * (COLS - 1)) / COLS
+        val rowH = min(cellW * 1.12f, (h - gap * (rows - 1)) / rows)
+        val total = rows * rowH + (rows - 1) * gap
+        val top = (h - total) / 2f
+        val old = slots.associateBy { it.e.key }
+        val next = ArrayList<Slot>()
+        for (e in list) {
+            val s = Slot(e)
+            val p = pos[e] ?: continue
+            s.to.set(
+                p[0] * (cellW + gap), top + p[1] * (rowH + gap),
+                p[0] * (cellW + gap) + e.sx * cellW + (e.sx - 1) * gap,
+                top + p[1] * (rowH + gap) + e.sy * rowH + (e.sy - 1) * gap
+            )
+            val o = old[e.key]
+            if (o != null && animate) s.from.set(o.cur) else s.from.set(s.to)
+            s.cur.set(s.from)
+            if (o == null && animate) e.view.alpha = 0f
+            next.add(s)
+        }
+        animator?.cancel()
+        slots = next
+        if (!animate) {
+            for (s in slots) { s.cur.set(s.to); s.e.view.alpha = 1f }
+            requestLayout()
+            return
+        }
+        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 520
+            interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                for (s in slots) {
+                    s.cur.set(
+                        s.from.left + (s.to.left - s.from.left) * t, s.from.top + (s.to.top - s.from.top) * t,
+                        s.from.right + (s.to.right - s.from.right) * t, s.from.bottom + (s.to.bottom - s.from.bottom) * t
+                    )
+                    if (s.e.view.alpha < 1f) s.e.view.alpha = t
+                }
+                requestLayout()
+            }
+            start()
+        }
+    }
+
+    override fun onMeasure(wSpec: Int, hSpec: Int) {
+        setMeasuredDimension(MeasureSpec.getSize(wSpec), MeasureSpec.getSize(hSpec))
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (w > 0 && h > 0) {
+            val p = pending
+            val cur = slots.map { it.e }
+            if (p != null) apply(p, false) else if (cur.isNotEmpty()) apply(cur, false)
+        }
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        for (s in slots) {
+            val v = s.e.view
+            if (v.parent !== this) continue
+            val w = s.cur.width().toInt(); val h = s.cur.height().toInt()
+            v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+            v.layout(s.cur.left.toInt(), s.cur.top.toInt(), s.cur.left.toInt() + w, s.cur.top.toInt() + h)
+        }
+    }
+}

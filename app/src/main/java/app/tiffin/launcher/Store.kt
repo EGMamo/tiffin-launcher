@@ -1,0 +1,244 @@
+package app.tiffin.launcher
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** One thing placed on the home screen or in the dock. */
+class Item(var id: Long, var type: String, var container: String, var col: Int, var row: Int) {
+    var spanX = 1           // widgets only: size in grid columns (6 per row)
+    var spanY = 1
+    var pkg: String? = null
+    var cls: String? = null
+    var user = 0L
+    var sid: String? = null      // pinned shortcut id
+    var label: String? = null
+    var uri: String? = null      // legacy shortcut intent
+    var icon: String? = null     // legacy shortcut icon file
+    var widgetId = -1
+    var tier = 0                 // home apps: 0 small, 1 medium, 2 big
+    var base = 0                 // tier of the starting layout (restored by the morning reset)
+    var pinned = false           // pinned tiles skip re-ranking and the morning reset
+
+    fun toJson() = JSONObject().apply {
+        put("id", id); put("type", type); put("c", container); put("col", col); put("row", row)
+        put("sx", spanX); put("sy", spanY); put("user", user); put("wid", widgetId)
+        put("tier", tier); put("base", base); put("pin", pinned)
+        pkg?.let { put("pkg", it) }; cls?.let { put("cls", it) }; sid?.let { put("sid", it) }
+        label?.let { put("label", it) }; uri?.let { put("uri", it) }; icon?.let { put("icon", it) }
+    }
+
+    companion object {
+        fun from(o: JSONObject) = Item(o.getLong("id"), o.getString("type"), o.getString("c"), o.getInt("col"), o.getInt("row")).apply {
+            spanX = o.optInt("sx", 1); spanY = o.optInt("sy", 1); user = o.optLong("user", 0); widgetId = o.optInt("wid", -1)
+            tier = o.optInt("tier", 0); base = o.optInt("base", 0); pinned = o.optBoolean("pin", false)
+            pkg = o.optString("pkg", "").ifEmpty { null }; cls = o.optString("cls", "").ifEmpty { null }
+            sid = o.optString("sid", "").ifEmpty { null }; label = o.optString("label", "").ifEmpty { null }
+            uri = o.optString("uri", "").ifEmpty { null }; icon = o.optString("icon", "").ifEmpty { null }
+        }
+    }
+}
+
+/** Persistent state: layout, hidden apps, currencies, caches. Singleton so every activity sees the same data. */
+class Store private constructor(val ctx: Context) {
+    companion object {
+        const val COLS = 6
+        const val DOCK = 6
+        @Volatile private var inst: Store? = null
+        fun get(c: Context): Store = inst ?: synchronized(this) { inst ?: Store(c.applicationContext).also { inst = it } }
+    }
+
+    val sp = ctx.getSharedPreferences("tiffin", Context.MODE_PRIVATE)
+    val items = ArrayList<Item>()
+    @Volatile var version = 0
+
+    init {
+        try {
+            val arr = JSONArray(sp.getString("items", "[]"))
+            for (i in 0 until arr.length()) items.add(Item.from(arr.getJSONObject(i)))
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized fun save() {
+        val arr = JSONArray(); items.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("items", arr.toString()).apply()
+        version++
+    }
+
+    fun nextId(): Long = (items.maxOfOrNull { it.id } ?: 0L) + 1
+
+    /** Which layout generation was seeded. The redesign is generation 2. */
+    var layoutGen: Int
+        get() = sp.getInt("layoutGen", 0)
+        set(v) = sp.edit().putInt("layoutGen", v).apply()
+
+    var themed: Boolean
+        get() = sp.getBoolean("themed", true)
+        set(v) = sp.edit().putBoolean("themed", v).apply()
+
+    var hidden: Set<String>
+        get() = sp.getStringSet("hidden", emptySet()) ?: emptySet()
+        set(v) = sp.edit().putStringSet("hidden", HashSet(v)).apply()
+
+    var currencies: List<String>
+        get() = (sp.getString("currencies", Flavor.CURRENCIES) ?: "").split(",").filter { it.isNotBlank() }
+        set(v) = sp.edit().putString("currencies", v.joinToString(",")).apply()
+
+    /** Small one-time upgrades applied to an existing layout. What each number means is up to the flavor. */
+    var migrated: Int
+        get() = sp.getInt("migrated", 0)
+        set(v) = sp.edit().putInt("migrated", v).apply()
+
+    /** Columns in the app drawer: 4, 5, 6 or 7. */
+    var drawerCols: Int
+        get() = sp.getInt("drawerCols", 5).coerceIn(4, 7)
+        set(v) = sp.edit().putInt("drawerCols", v.coerceIn(4, 7)).apply()
+
+    /** True once tiles were ranked with real screen time (usage access on). */
+    var rankedWithAccess: Boolean
+        get() = sp.getBoolean("rankedWithAccess", false)
+        set(v) = sp.edit().putBoolean("rankedWithAccess", v).apply()
+
+    var ratesJson: String?
+        get() = sp.getString("rates", null)
+        private set(v) = sp.edit().putString("rates", v).apply()
+    var ratesTs: Long
+        get() = sp.getLong("ratesTs", 0)
+        private set(v) = sp.edit().putLong("ratesTs", v).apply()
+
+    fun saveRates(json: String, ts: Long) { ratesJson = json; ratesTs = ts }
+
+    var weatherJson: String?
+        get() = sp.getString("weather", null)
+        set(v) = sp.edit().putString("weather", v).apply()
+
+    // ---- ranking state ----
+    /** Start of the current counting window (set by the morning reset). */
+    var resetTs: Long
+        get() = sp.getLong("resetTs", 0)
+        set(v) = sp.edit().putLong("resetTs", v).apply()
+
+    /** When tiles were last re-ranked. */
+    var rankTs: Long
+        get() = sp.getLong("rankTs", 0)
+        set(v) = sp.edit().putLong("rankTs", v).apply()
+
+    /** The "day" (it starts at 4 AM) of the last morning reset. */
+    var resetDay: String
+        get() = sp.getString("resetDay", "") ?: ""
+        set(v) = sp.edit().putString("resetDay", v).apply()
+
+    var usageAsked: Boolean
+        get() = sp.getBoolean("usageAsked", false)
+        set(v) = sp.edit().putBoolean("usageAsked", v).apply()
+
+    private fun counts(): JSONObject = try { JSONObject(sp.getString("counts", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+
+    @Synchronized fun bumpLaunch(pkg: String) {
+        val o = counts()
+        o.put(pkg, o.optInt(pkg, 0) + 1)
+        sp.edit().putString("counts", o.toString()).apply()
+    }
+
+    fun launchCount(pkg: String): Int = counts().optInt(pkg, 0)
+
+    @Synchronized fun clearLaunchCounts() { sp.edit().putString("counts", "{}").apply() }
+
+    // ---- Launcher settings ----
+    /** How many big and medium tiles the home screen has. Only the user changes these. */
+    var bigCount: Int
+        get() = sp.getInt("bigCount", 2).coerceIn(0, 4)
+        set(v) = sp.edit().putInt("bigCount", v.coerceIn(0, 4)).apply()
+    var medCount: Int
+        get() = sp.getInt("medCount", 4).coerceIn(0, 9)
+        set(v) = sp.edit().putInt("medCount", v.coerceIn(0, 9)).apply()
+
+    /** Also show the air quality tag from 101, "Unhealthy for sensitive groups". */
+    var aqiSensitive: Boolean
+        get() = sp.getBoolean("aqiSensitive", false)
+        set(v) = sp.edit().putBoolean("aqiSensitive", v).apply()
+
+    // ---- App drawer ----
+    /** Bumped whenever a drawer setting, shelf or hidden app changes, so the drawer knows to refresh. */
+    var drawerVersion: Int
+        get() = sp.getInt("drawerVersion", 0)
+        private set(v) = sp.edit().putInt("drawerVersion", v).apply()
+    fun touchDrawer() { drawerVersion = drawerVersion + 1 }
+
+    /** Drawer style: false shows the shelves, true opens straight into the A to Z list. */
+    var drawerByLetter: Boolean
+        get() = sp.getBoolean("drawerByLetter", false)
+        set(v) = sp.edit().putBoolean("drawerByLetter", v).apply()
+
+    /** Columns on the glass shelves: 4, 5 or 6. */
+    var shelfCols: Int
+        get() = sp.getInt("shelfCols", 4).coerceIn(4, 6)
+        set(v) = sp.edit().putInt("shelfCols", v.coerceIn(4, 6)).apply()
+
+    /** Full rows a folded shelf shows: 1 or 2. Carries over the old choice of four or eight apps. */
+    var shelfRows: Int
+        get() = sp.getInt("shelfRows", if (sp.getInt("shelfApps", 8) == 4) 1 else 2).coerceIn(1, 2)
+        set(v) = sp.edit().putInt("shelfRows", v.coerceIn(1, 2)).apply()
+
+    /** 0 small, 1 medium, 2 large. */
+    var iconSize: Int
+        get() = sp.getInt("iconSize", 1).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("iconSize", v).apply()
+    var drawerLabels: Boolean
+        get() = sp.getBoolean("drawerLabels", true)
+        set(v) = sp.edit().putBoolean("drawerLabels", v).apply()
+
+    /** True for a solid dark drawer, false for frosted glass. */
+    var drawerSolid: Boolean
+        get() = sp.getBoolean("drawerSolid", false)
+        set(v) = sp.edit().putBoolean("drawerSolid", v).apply()
+
+    var workOn: Boolean
+        get() = sp.getBoolean("workOn", Flavor.WORK_HOURS)
+        set(v) = sp.edit().putBoolean("workOn", v).apply()
+
+    /** Work days as Calendar day numbers (Sunday is 1). */
+    var workDays: Set<Int>
+        get() = (sp.getString("workDays", "2,3,4,5,6") ?: "").split(",").mapNotNull { it.toIntOrNull() }.toSet()
+        set(v) = sp.edit().putString("workDays", v.sorted().joinToString(",")).apply()
+
+    /** Minutes after midnight. */
+    var workStart: Int
+        get() = sp.getInt("workStart", 9 * 60)
+        set(v) = sp.edit().putInt("workStart", v).apply()
+    var workEnd: Int
+        get() = sp.getInt("workEnd", 17 * 60)
+        set(v) = sp.edit().putInt("workEnd", v).apply()
+
+    /** Shelf names, order, hidden shelves and the apps the user moved by hand. */
+    var shelvesJson: String?
+        get() = sp.getString("shelves", null)
+        set(v) = sp.edit().putString("shelves", v).apply()
+
+    /** Where the drawer was left: page, scroll spot and open shelves. */
+    var drawerSpot: String?
+        get() = sp.getString("drawerSpot", null)
+        set(v) = sp.edit().putString("drawerSpot", v).apply()
+
+    var contactsAsked: Boolean
+        get() = sp.getBoolean("contactsAsked", false)
+        set(v) = sp.edit().putBoolean("contactsAsked", v).apply()
+
+    /** Hides or unhides an app everywhere (drawer and pickers). */
+    fun setHidden(key: String, hide: Boolean) {
+        hidden = if (hide) hidden + key else hidden - key
+        touchDrawer()
+    }
+
+    // ---- layout helpers ----
+    fun homeItems() = items.filter { it.container == "home" }
+    fun dockItem(slot: Int) = items.firstOrNull { it.container == "dock" && it.col == slot }
+
+    /** Adds a pinned or legacy shortcut to the home screen as a small tile. */
+    fun addShortcutItem(item: Item): Boolean {
+        item.container = "home"; item.tier = 0; item.base = 0
+        items.add(item); save()
+        return true
+    }
+}
