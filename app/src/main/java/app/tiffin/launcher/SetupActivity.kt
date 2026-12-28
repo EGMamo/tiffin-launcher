@@ -263,7 +263,7 @@ class SetupActivity : GuidePage() {
         hero(col, "check", if (home) "Tiffin is ready" else "Make Tiffin your home app", if (home) "Everything you chose is on your home screen." else "Then the Home button brings you to Tiffin. You can go back to your old home screen in Android's settings at any time.")
         point(col, "plus", "Hold an empty spot to add apps and widgets, or to open Launcher settings.")
         point(col, "list", "Swipe up for all your apps and search.")
-        point(col, "moon", "Double-tap an empty spot to turn the screen off. Tiffin explains how to switch this on the first time.")
+        if (SleepService.included(this)) point(col, "moon", "Double-tap an empty spot to turn the screen off. Tiffin explains how to switch this on the first time.")
         if (home) buttons("Go to my home screen", { finishSetup() })
         else buttons("Set as home app", { waiting = true; startActivityForResult(QuickAction.homeRequest(this), HOME) }, "Not now") { finishSetup() }
     }
