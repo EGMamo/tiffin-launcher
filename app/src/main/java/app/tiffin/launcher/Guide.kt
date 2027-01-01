@@ -163,6 +163,9 @@ enum class Ask(val glyph: String, val short: String, val title: String, val why:
     companion object {
         const val REQUEST = 700
 
+        /** What this build can ask for. */
+        fun offered(ctx: Context) = entries.filter { it != SLEEP || SleepService.included(ctx) }
+
         private fun granted(ctx: Context, p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
         fun appInfo(act: Activity) = open(act, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${act.packageName}")))
@@ -237,7 +240,7 @@ class PermissionsActivity : PageActivity() {
     override fun fill(col: LinearLayout) {
         note(col, "Tiffin works without any of these. Tap one to see what it's for.")
         card(col, null) {
-            for (a in Ask.entries) link(a.short, if (a.on(this@PermissionsActivity)) "On" else "Off") { startActivity(ExplainActivity.of(this@PermissionsActivity, a)) }
+            for (a in Ask.offered(this@PermissionsActivity)) link(a.short, if (a.on(this@PermissionsActivity)) "On" else "Off") { startActivity(ExplainActivity.of(this@PermissionsActivity, a)) }
         }
     }
 }

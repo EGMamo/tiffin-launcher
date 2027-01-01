@@ -64,7 +64,7 @@ object Flavor {
             link("City for weather", if (locationWorks(act)) "Your location" else store.city?.name?.substringBefore(',') ?: "Not set") { go(CityActivity::class.java) }
         }
         act.card(col, "Tiffin") {
-            link("Permissions", "${Ask.entries.count { it.on(act) }} of ${Ask.entries.size} on") { go(PermissionsActivity::class.java) }
+            link("Permissions", "${Ask.offered(act).count { it.on(act) }} of ${Ask.offered(act).size} on") { go(PermissionsActivity::class.java) }
             link("About", "Version ${versionOf(act)}") { go(AboutActivity::class.java) }
         }
     }

@@ -35,6 +35,9 @@ android {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
+        // For installing from a file on the phone. Play Protect blocks apps with an accessibility
+        // service there, so src/sideload/AndroidManifest.xml takes out double tap to sleep.
+        create("sideload") { initWith(getByName("release")) }
     }
     // Google's encrypted list of libraries has no use outside the Play Store.
     dependenciesInfo { includeInApk = false; includeInBundle = false }

@@ -1,6 +1,9 @@
 package app.tiffin.launcher
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
 import android.view.accessibility.AccessibilityEvent
 
 /**
@@ -14,5 +17,13 @@ class SleepService : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean { if (instance === this) instance = null; return super.onUnbind(intent) }
     override fun onDestroy() { if (instance === this) instance = null; super.onDestroy() }
 
-    companion object { @Volatile var instance: SleepService? = null }
+    companion object {
+        @Volatile var instance: SleepService? = null
+
+        /** False in the sideload build, whose manifest leaves this service out. */
+        fun included(ctx: Context) = try {
+            ctx.packageManager.getServiceInfo(ComponentName(ctx, SleepService::class.java), PackageManager.ComponentInfoFlags.of(0))
+            true
+        } catch (_: PackageManager.NameNotFoundException) { false }
+    }
 }

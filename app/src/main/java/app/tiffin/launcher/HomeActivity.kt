@@ -974,6 +974,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
             return
         }
+        if (!SleepService.included(this)) return
         if (Flavor.explainSleep(this)) return
         // First use: the user switches the helper on once in Accessibility settings.
         val now = android.os.SystemClock.uptimeMillis()
